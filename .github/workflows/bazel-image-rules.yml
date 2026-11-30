@@ -101,12 +101,13 @@ jobs:
           printf 'common --downloader_config=%s\n' "$RUNNER_TEMP/native-vs-mirrors.cfg" >> .bazelrc.user
           printf 'common --registry=file://%s/upstream-catalog\n' "$RUNNER_TEMP" >> .bazelrc.user
           printf '%s\n' 'common --registry=https://raw.githubusercontent.com/sonic-net/sonic-bazel-registry/main' 'common --registry=https://bcr.bazel.build' >> .bazelrc.user
-          printf '%s\n' 'build --remote_cache=grpc://172.16.0.4:9092' 'build --remote_upload_local_results=false' >> .bazelrc.user
+          printf '%s\n' 'build --remote_cache=' 'build --remote_executor=' 'build --remote_upload_local_results=false' >> .bazelrc.user
           printf 'common --distdir=%s/official-p4/sources\n' "$RUNNER_TEMP" >> .bazelrc.user
           for archive in "$RUNNER_TEMP"/verified-arm/*/src.tar.gz; do
             test -f "$archive"
             printf 'common --distdir=%s\n' "${archive%/src.tar.gz}" >> .bazelrc.user
           done
+          printf 'build --disk_cache=%s/sonic-326-action-cache\n' "$RUNNER_TEMP" >> .bazelrc.user
           cat .bazelrc.user
       - name: Build the complete VS AMD64 Trixie FIPS DASH runtime installer
         run: |
