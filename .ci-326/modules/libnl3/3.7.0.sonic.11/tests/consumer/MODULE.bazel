@@ -1,0 +1,8 @@
+module(name = "libnl3_shared_runtime_consumer")
+
+bazel_dep(name = "libnl3", version = "3.7.0.sonic.11")
+bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
+
+gcc = use_extension("@sonic_build_infra//toolchains/gcc:extensions.bzl", "gcc")
+use_repo(gcc, "gcc_toolchains")
+register_toolchains("@gcc_toolchains//:all")

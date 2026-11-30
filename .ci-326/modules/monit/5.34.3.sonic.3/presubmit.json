@@ -1,0 +1,26 @@
+{
+  "architectures": [
+    "amd64"
+  ],
+  "generated_module_overlay": true,
+  "consumer_deps": [
+    {
+      "name": "sonic-build-infra",
+      "version": "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de",
+      "repo_name": "sonic_build_infra"
+    }
+  ],
+  "platforms": {
+    "amd64": "@sonic_build_infra//platforms:x86_64_trixie"
+  },
+  "build_targets": [
+    "@monit//:monit.runtime",
+    "@monit//:monit.control",
+    "@monit//:original_check_binaries",
+    "@monit//:monit.runtime_metadata",
+    "@monit//:monit.runtime.debug_symbols"
+  ],
+  "test_targets": [
+    "@monit//:installation_test"
+  ]
+}

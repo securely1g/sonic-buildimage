@@ -1,0 +1,18 @@
+# AUTO-GENERATED. DO NOT EDIT MANUALLY.
+# Source: ../MODULE.bazel
+# Generator: python3 ci/registry_ci.py sync-module --module audisp-tacplus --version 1.0.2.sonic.3
+
+module(name="audisp-tacplus",version="1.0.2.sonic.3")
+bazel_dep(name="bazel_skylib",version="1.9.2")
+bazel_dep(name="rules_cc",version="0.2.20")
+bazel_dep(name="rules_python",version="1.9.0.sonic.2")
+bazel_dep(name="platforms",version="1.0.0")
+bazel_dep(name="tar.bzl",version="0.10.5.sonic.2")
+bazel_dep(name="rules_distroless",version="0.9.4.sonic.26")
+bazel_dep(name="sonic-build-infra",version="0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de",repo_name="sonic_build_infra")
+bazel_dep(name="pam-tacplus",version="1.4.1.sonic.3")
+apt=use_extension("@rules_distroless//apt:extensions.bzl","apt")
+apt.import_lock(lock="@sonic_build_infra//apt:apt.lock.json")
+use_repo(apt,"tacacs_build_debian")
+http_archive=use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl","http_archive")
+http_archive(name="audisp_tacplus_src",urls=["https://codeload.github.com/daveolson53/audisp-tacplus/tar.gz/559c9f22edd4f2dea0ecedffb3ad9502b12a75b6"],type="tar.gz",sha256="6c36af60f317cfeb2b52294d30fdd24bbf3ed5a4f199fcfe49245b47a51a07cc",strip_prefix="audisp-tacplus-559c9f22edd4f2dea0ecedffb3ad9502b12a75b6",build_file="//:source.BUILD.bazel",patch_args=["-p1"],patches=['//:patches/0001-Porting-to-sonic.patch', '//:patches/0002-Remove-user-secret-from-accounting-log.patch', '//:patches/0003-Add-local-accounting.patch', '//:patches/0004-Trixie-fixes.patch', '//:patches/0005-Trixie-libauparse0t64-dependency.patch'])

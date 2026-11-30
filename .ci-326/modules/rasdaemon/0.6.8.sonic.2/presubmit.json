@@ -1,0 +1,25 @@
+{
+  "generated_module_overlay": true,
+  "architectures": [
+    "amd64"
+  ],
+  "consumer_deps": [
+    {
+      "name": "sonic-build-infra",
+      "version": "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de",
+      "repo_name": "sonic_build_infra"
+    }
+  ],
+  "platforms": {
+    "amd64": "@sonic_build_infra//platforms:x86_64_trixie"
+  },
+  "build_targets": [
+    "@rasdaemon//:rasdaemon.runtime",
+    "@rasdaemon//:rasdaemon.runtime.debug_symbols",
+    "@rasdaemon//:rasdaemon.runtime_metadata"
+  ],
+  "test_targets": [
+    "@rasdaemon//:version_test",
+    "@rasdaemon//:installation_test"
+  ]
+}

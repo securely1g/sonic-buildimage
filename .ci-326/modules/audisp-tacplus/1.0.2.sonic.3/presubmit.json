@@ -1,0 +1,25 @@
+{
+  "architectures": [
+    "amd64"
+  ],
+  "generated_module_overlay": true,
+  "consumer_deps": [
+    {
+      "name": "sonic-build-infra",
+      "version": "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de",
+      "repo_name": "sonic_build_infra"
+    }
+  ],
+  "platforms": {
+    "amd64": "@sonic_build_infra//platforms:x86_64_trixie"
+  },
+  "build_targets": [
+    "@audisp-tacplus//:audisp-tacplus.runtime",
+    "@audisp-tacplus//:audisp-tacplus.control",
+    "@audisp-tacplus//:audisp-tacplus.runtime.debug_symbols",
+    "@audisp-tacplus//:audisp-tacplus.runtime_metadata"
+  ],
+  "test_targets": [
+    "@audisp-tacplus//:installation_test"
+  ]
+}

@@ -1,0 +1,24 @@
+From: securely1g <securely1g@gmail.com>
+Subject: [PATCH] Fetch the native APT inspection tool lock from sonic-net
+
+Registry patch 0041 introduced the tool lock from sonic-build-infra. Its
+commit is available on sonic-net master. Use the official raw URL and
+retain the checksum so both native tool download paths get identical
+package selections and reject changed bytes.
+
+diff --git a/MODULE.bazel b/MODULE.bazel
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -2,3 +2,3 @@
+     name = "rules_distroless",
+-    version = "0.9.4.sonic.26",
++    version = "0.9.4.sonic.27",
+     compatibility_level = 1,
+diff --git a/apt/private/native_tools.bzl b/apt/private/native_tools.bzl
+--- a/apt/private/native_tools.bzl
++++ b/apt/private/native_tools.bzl
+@@ -6,3 +6,3 @@
+ # generated APT repositories would require these tools to fetch themselves.
+-_LOCK_URL = "https://raw.githubusercontent.com/securely1g/sonic-build-infra/08e0956f80574b27a9b68e72fe855cc0089058e5/apt/apt.lock.json"
++_LOCK_URL = "https://raw.githubusercontent.com/sonic-net/sonic-build-infra/08e0956f80574b27a9b68e72fe855cc0089058e5/apt/apt.lock.json"
+ _LOCK_SHA256 = "10c93aded0d9123c052a8e02c40264e8138da881122136affdf4db0d6647ad31"

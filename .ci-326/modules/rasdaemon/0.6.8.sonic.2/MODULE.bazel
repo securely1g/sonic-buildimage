@@ -1,0 +1,15 @@
+module(name = "rasdaemon", version = "0.6.8.sonic.2")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
+bazel_dep(name = "bazel_skylib", version = "1.8.2")
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
+bazel_dep(name = "rules_distroless", version = "0.9.4.sonic.26")
+apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+use_repo(apt, "rasdaemon_build_debian")
+prepared_source = use_repo_rule("@sonic_build_infra//source:prepared_source.bzl", "prepared_source")
+prepared_source(
+    name = "rasdaemon_src", build_file = "//:source.BUILD.bazel",
+    inputs = {"0001-Check-CPUs-online-not-configured.patch": "//:0001-Check-CPUs-online-not-configured.patch"},
+    steps = ['{"op":"archive","urls":["https://snapshot.debian.org/archive/debian/20230206T092119Z/pool/main/r/rasdaemon/rasdaemon_0.6.8.orig.tar.gz"],"sha256":"d7c9ad61a13ca230e376db4014ae3192992eff10908adf38fad1917609f7d341","strip_prefix":"rasdaemon-0.6.8"}', '{"op":"archive","urls":["https://snapshot.debian.org/archive/debian/20230206T092119Z/pool/main/r/rasdaemon/rasdaemon_0.6.8-1.debian.tar.xz"],"sha256":"651e13bf4bfb489dce0f427a46bf2ee015548c30fcfec32c544d98806225e63f"}', '{"op":"patch","input":"0001-Check-CPUs-online-not-configured.patch"}', '{"op":"patch_series","series":"debian/patches/series","format":"native"}'],
+)
