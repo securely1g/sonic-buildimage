@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.bazel.ci import resolution, time_vs_image, resources
 from tools.bazel.ci.https_download import open_https
 from tools.bazel.kernel import remote_bundle
-from tools.bazel.kernel.cache_identity import UPSTREAM_REGISTRY, kernel_source_repository
+from tools.bazel.kernel.cache_identity import SONIC_REGISTRY, kernel_source_repository, verify_kernel_recipe
 
 MANIFEST = "kernel-packages.json"
 PROVENANCE = "kernel-provenance.json"
@@ -41,7 +41,7 @@ RESOLUTION_RECORDS = {
 }
 KERNEL_PATH = Path("src/sonic-linux-kernel")
 DOWNLOADER_CONFIG = Path("tools/bazel/debian_mirrors.cfg")
-REGISTRY_PREFIX = "https://raw.githubusercontent.com/securely1g/sonic-bazel-registry/"
+REGISTRY_PREFIX = SONIC_REGISTRY
 DEFAULT_REGISTRY = REGISTRY_PREFIX + "main"
 WATCHED = [
     ".gitmodules", "Makefile", "Makefile.work", "rules/linux-kernel.mk", "rules/linux-kernel.dep",
@@ -127,11 +127,27 @@ def consumer_modules(workspace, source, kernel_gitlink):
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-" + re.escape(kernel_gitlink), kernel.get("version", "")),
             "registered kernel version differs from the checked-out gitlink")
     infra = modules["sonic-build-infra"]
+    # A registry overlay can replace the MODULE in the upstream archive. Bind
+    # both inputs before using its declared tools; the lock check independently
+    # verifies that Bazel resolved and installed this exact overlay.
+    recipe_path = workspace / "tools/bazel/kernel/registered_source.json"
+    kernel_recipe = {}
+    if recipe_path.exists():
+        recipe = json.loads(regular(recipe_path).read_bytes())
+        registered = regular(recipe_path.with_name("registered.MODULE.bazel"))
+        require(set(recipe) == {"checkout_module_sha256", "source_json_sha256"}
+                and sha256(source / "MODULE.bazel") == recipe["checkout_module_sha256"]
+                and re.fullmatch(r"[0-9a-f]{64}", recipe["source_json_sha256"]),
+                "kernel checkout differs from the reviewed registry packaging")
+        registered_root, source_modules = module_declarations(registered)
+        require(registered_root == {"name": kernel["name"], "version": kernel["version"]},
+                "registered kernel packaging identifies a different producer")
+        kernel_recipe = {"source_json_sha256": recipe["source_json_sha256"], "module_sha256": sha256(registered)}
     require(infra == source_modules.get("sonic-build-infra")
             and infra.get("repo_name") == "sonic_build_infra"
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{40}", infra.get("version", "")),
             "kernel consumer tools version differs from its source module")
-    return {name: value["version"] for name, value in modules.items()}
+    return {name: value["version"] for name, value in modules.items()}, kernel_recipe
 
 
 def native_architecture():
@@ -309,11 +325,13 @@ def source_state(workspace, architecture=None, kernel_config=None):
     # buildimage commit. This permits verified reuse without changing package,
     # manifest or provenance timestamps merely because HEAD advanced.
     handoff = git(workspace, "ls-tree", "-r", "HEAD", "--", *WATCHED)
-    return {"source_commit": source_commit, "consumer_inputs_sha256": hashlib.sha256(handoff.encode()).hexdigest(),
+    modules, recipe = consumer_modules(workspace, source, kernel_gitlink)
+    return {**({"kernel_recipe": recipe} if recipe else {}),
+            "source_commit": source_commit, "consumer_inputs_sha256": hashlib.sha256(handoff.encode()).hexdigest(),
             "kernel_gitlink": kernel_gitlink,
             "source_tree_sha256": identity, "source_archives": source_archives(source),
             "kernel_config": configuration,
-            "modules": consumer_modules(workspace, source, kernel_gitlink), "launcher": launcher_contract(workspace, source, architecture)}
+            "modules": modules, "launcher": launcher_contract(workspace, source, architecture)}
 
 
 def verify_tools(tools, architecture):
@@ -453,8 +471,8 @@ def configure_registry(workspace):
                               contents, re.MULTILINE))
     registries = re.findall(r"(?<!\S)--registry=(\S+)", contents)
     require(len(matches) == 1 and matches[0][1] == DEFAULT_REGISTRY
-            and registries == [DEFAULT_REGISTRY, UPSTREAM_REGISTRY, "https://bcr.bazel.build"],
-            "kernel workspace must select fork, upstream, and central registries in order")
+            and registries == [DEFAULT_REGISTRY, "https://bcr.bazel.build"],
+            "kernel workspace must select the SONiC and central registries in order")
     registry = selected_registry()
     if registry != DEFAULT_REGISTRY:
         rc.write_text(contents[:matches[0].start(1)] + registry + contents[matches[0].end(1):])
@@ -486,10 +504,7 @@ def inspect_resolution(workdir, consumer, source, registry, *, fetch=None):
     hashes = json.loads(lock.read_text()).get("registryFileHashes", {})
     def source_url(module, version):
         path = "/modules/" + module + "/" + version
-        origin = registry
-        if hashes.get(registry + path + "/MODULE.bazel") == "not found":
-            origin = UPSTREAM_REGISTRY
-        return origin + path + "/source.json"
+        return registry + path + "/source.json"
 
     kernel_version = source["modules"]["sonic-linux-kernel"]
     kernel_url = source_url("sonic-linux-kernel", kernel_version)
@@ -501,9 +516,12 @@ def inspect_resolution(workdir, consumer, source, registry, *, fetch=None):
         kernel_data = fetch(kernel_url)
     require(len(kernel_data) <= 1024 * 1024 and hashlib.sha256(kernel_data).hexdigest() == hashes[kernel_url],
             "kernel source metadata differs from the tested resolution lock")
+    if "kernel_recipe" in source:
+        module_url = kernel_url.removesuffix("source.json") + "MODULE.bazel"
+        verify_kernel_recipe(source["kernel_recipe"], kernel_data, hashes.get(module_url))
     kernel_metadata = json.loads(kernel_data)
     commit = source["kernel_gitlink"]
-    require(kernel_metadata.get("url") == kernel_source_repository(kernel_version) + "/archive/" + commit + ".tar.gz"
+    require(kernel_metadata.get("url") == "https://github.com/sonic-net/sonic-linux-kernel/archive/" + commit + ".tar.gz"
             and kernel_metadata.get("strip_prefix") == "sonic-linux-kernel-" + commit,
             "registered kernel source differs from the checked-out gitlink")
     integrity = kernel_metadata.get("integrity", "")
@@ -523,7 +541,7 @@ def inspect_resolution(workdir, consumer, source, registry, *, fetch=None):
             "kernel tools source metadata differs from the tested resolution lock")
     metadata = json.loads(data)
     infra_commit = infra_version.rsplit("-", 1)[1]
-    require(metadata.get("url") == "https://github.com/securely1g/sonic-build-infra/archive/" + infra_commit + ".tar.gz"
+    require(metadata.get("url") == "https://github.com/sonic-net/sonic-build-infra/archive/" + infra_commit + ".tar.gz"
             and metadata.get("strip_prefix") == "sonic-build-infra-" + infra_commit,
             "kernel tools registry source differs from its module version")
     integrity = metadata.get("integrity", "")
