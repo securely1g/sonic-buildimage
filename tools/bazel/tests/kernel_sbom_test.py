@@ -53,14 +53,17 @@ class RegistryPatchPedigreeTest(unittest.TestCase):
                 ("0.0.3-" + previous_source, "securely1g", "066e962d36592590d2f6634202b5176922aad07c"),
                 ("0.0.4-" + previous_source, "securely1g", "bfde140643a14e408e5bd9aa3c4610870685ae04"),
                 ("0.0.5-dea1b2300ab2ec706810817d97ff3761379eb3f0", "sonic-net", "872ed827b70638f667f5ef6e0bab64c4f3e177b4"),
+                ("0.0.6-966f3fa27cb8298fd6875fe7b538c9ecb392284f", "sonic-net", "2d897e0a1317f24836f9a11ad8416ec3716c16da"),
                 (version, "sonic-net", "2d897e0a1317f24836f9a11ad8416ec3716c16da"),
             ):
                 with self.subTest(release=release):
                     manifest = {"source_files": [{"name": p, "sha256": h} for p, h in hashes.items()]}
                     args = (workspace, manifest, release.split("-", 1)[1], release)
                     patches, properties = sbom_kernel_deb._patches(*args)
+                    patch_release = ("0.0.6-966f3fa27cb8298fd6875fe7b538c9ecb392284f"
+                                     if release == version else release)
                     prefix = (f"https://github.com/{owner}/sonic-bazel-registry/blob/{revision}/"
-                              f"modules/sonic-linux-kernel/{release}/overlay/")
+                              f"modules/sonic-linux-kernel/{patch_release}/overlay/")
                     self.assertEqual({p["diff"]["url"] for p in patches}, {prefix + p for p in hashes})
                     self.assertEqual({p["value"] for p in properties}, {h + "  " + p for p, h in hashes.items()})
                     manifest["source_files"][0]["sha256"] = "0" * 64

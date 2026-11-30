@@ -52,6 +52,11 @@ REGISTRY_OVERLAY_COMMITS = {
     "0.0.6-966f3fa27cb8298fd6875fe7b538c9ecb392284f": (
         "sonic-net", "2d897e0a1317f24836f9a11ad8416ec3716c16da"),
 }
+# Later registry recipes can retain the exact overlay files from an earlier
+# public recipe. Link to their original immutable publication in the SBOM.
+PATCH_SOURCE_RELEASE = {
+    "0.0.7-966f3fa27cb8298fd6875fe7b538c9ecb392284f": "0.0.6-966f3fa27cb8298fd6875fe7b538c9ecb392284f",
+}
 REGISTRY_PATCH_HASHES = {
     "patches-debian/bazel-install-outputs.patch": "ce84bcecd9c98abcdd5c4d7e65e4cc57c66f97fb8f654c78604ab066201a4611",
     "patches-debian/bazel-relocatable-tools.patch": "d4f28a1e44b37532e1fa4476525d0ff575bc4e74f03a36e72133fe6ddd728414",
@@ -68,7 +73,8 @@ def _patches(workspace, manifest, commit, module_version=None):
                    if record["name"] in {"disable-secureboot-config-checks.patch", "bazel-debug-sources.patch",
                                          "bazel-relocatable-tools.patch", "bazel-install-outputs.patch"})
     inventory = {item["name"]: item["sha256"] for item in manifest["source_files"]}
-    publication = REGISTRY_OVERLAY_COMMITS.get(module_version)
+    patch_release = PATCH_SOURCE_RELEASE.get(module_version, module_version)
+    publication = REGISTRY_OVERLAY_COMMITS.get(patch_release)
     overlays = REGISTRY_PATCH_HASHES if publication else {}
     source_url = kernel.kernel_source_repository(module_version)
     patch_sources = []
@@ -81,7 +87,7 @@ def _patches(workspace, manifest, commit, module_version=None):
         # gitlink file may have different content or may be absent altogether.
         owner, revision = publication
         url = (f"https://github.com/{owner}/sonic-bazel-registry/blob/{revision}/"
-               f"modules/sonic-linux-kernel/{module_version}/overlay/{path}")
+               f"modules/sonic-linux-kernel/{patch_release}/overlay/{path}")
         patch_sources.append((path, {"path": path, "sha256": digest}, url))
 
     patches, properties = [], []
