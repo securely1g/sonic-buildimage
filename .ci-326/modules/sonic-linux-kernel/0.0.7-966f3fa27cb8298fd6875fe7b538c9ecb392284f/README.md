@@ -21,3 +21,8 @@ Both AMD64 and ARM64 builds use the archive checksums from Debian's
 The registry presubmit builds the runtime, debug, headers and kbuild Debian
 packages, the runtime TAR, package metadata, control archive and boot files.
 It also runs the producer, installer and tool generation tests.
+
+The overlay backports the Speakup host-generator fix proposed in
+[sonic-net/sonic-linux-kernel#679](https://github.com/sonic-net/sonic-linux-kernel/pull/679)
+so the pinned kernel builds when Bazel supplies absolute source paths longer than
+255 bytes. The patch is included in the registry entry.

@@ -1,5 +1,5 @@
 name: Image assembly rule contracts
-run-name: Verify official catalog for buildimage 13e57e92eed
+run-name: Verify official catalog for buildimage b3f5c851c14
 on: workflow_dispatch
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 13e57e92eed6834bd1cb1a42ea91614f9659b3eb
+          ref: b3f5c851c141e4a46134e8fc8266c4284ae987f7
       - name: Check out the upstream SONiC catalog
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,10 +44,12 @@ jobs:
       - name: Assemble the validation catalog outside the source checkout
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          test "$(git rev-parse HEAD)" = 13e57e92eed6834bd1cb1a42ea91614f9659b3eb
+          test "$(git rev-parse HEAD)" = b3f5c851c141e4a46134e8fc8266c4284ae987f7
           mv ci-upstream-registry "$RUNNER_TEMP/upstream-catalog"
           mv ci-staged-registry "$RUNNER_TEMP/proposed-entries"
           cp -a "$RUNNER_TEMP/proposed-entries/.ci-326/modules/." "$RUNNER_TEMP/upstream-catalog/modules/"
+          kernel="$RUNNER_TEMP/upstream-catalog/modules/sonic-linux-kernel/0.0.7-966f3fa27cb8298fd6875fe7b538c9ecb392284f"
+          printf '%s  %s\n' 55c8b7aab82f7f23ecbeba87723aca228647bfd436368dcfe68746a6e5017707 "$kernel/source.json" c250d32f518de7581e76af26041f2887c79b34e585220b9c17b2eb45b296c617 "$kernel/overlay/patches-sonic/speakup-allow-long-input-paths-in-map-generators.patch" | sha256sum --check
       - name: Register post-job cleanup
         id: runner_cleanup
         if: runner.environment == 'self-hosted'

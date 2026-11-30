@@ -48,6 +48,8 @@ def _kernel_sources_impl(module_ctx):
         line = line.partition("#")[0].strip()
         if line:
             patch_names.append("patches-sonic/" + line)
+    # Backport the proposed sonic-net/sonic-linux-kernel#679 fix to the pinned source.
+    patch_names.append("patches-sonic/speakup-allow-long-input-paths-in-map-generators.patch")
     inputs = {name: Label("//:" + name) for name in patch_names}
     for name in patch_names:
         steps.append(json.encode({"op": "patch", "input": name, "format": "gnu"}))
