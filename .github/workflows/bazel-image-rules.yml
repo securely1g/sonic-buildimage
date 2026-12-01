@@ -7,9 +7,9 @@ permissions:
 jobs:
   native-vs-installer:
     name: Native Bazel VS installer (AMD64)
-    runs-on: [self-hosted, linux, bazel-x64]
+    runs-on: [self-hosted, linux, bazel-x64, vs]
     # The first native build took 79 minutes; allow time for checks and cleanup.
-    timeout-minutes: 360
+    timeout-minutes: 720
     container:
       image: debian:trixie-20260918@sha256:9cc080028c43b27d2074d63a5f9caf7166d731494965616c1a6d2827a004585c
       # Use the existing native Sysmgr worker settings for nested Linux sandboxes.
