@@ -158,17 +158,20 @@ jobs:
           git check-ignore MODULE.bazel.lock
           registry=https://raw.githubusercontent.com/sonic-net/sonic-bazel-registry/main
           options=(--registry="$registry" --registry=https://bcr.bazel.build --lockfile_mode=update)
-          mkdir -p artifacts
+          # Keep both workspace output bases inside the registered cleanup directory.
+          image_base="--output_base=$SONIC_BAZEL_JOB_TEMP/bazel-startup/image"
+          models_base="--output_base=$SONIC_BAZEL_JOB_TEMP/bazel-startup/models"
+          mkdir -p "$SONIC_BAZEL_JOB_TEMP/bazel-startup" artifacts
           # The standalone module and image root use the same maintained registry.
-          (cd ../.. && tools/bazel/ci/libteam_draft_bazel.sh cquery --lockfile_mode=update \
+          (cd ../.. && tools/bazel/ci/libteam_draft_bazel.sh "$image_base" cquery --lockfile_mode=update \
             --platforms="$NATIVE_PLATFORM" --host_platform="$NATIVE_PLATFORM" \
             //src/sonic-yang-models:yang_models_package_test) > artifacts/image-root-targets.txt
           git rev-parse HEAD > artifacts/revision.txt
           uname -m > artifacts/execution-machine.txt
           python3 ../../tools/bazel/ci/bazel_commands.py --output artifacts/action-audit.json \
-            --bazel-arg="--registry=$registry" --bazel-arg=--registry=https://bcr.bazel.build \
+            --bazel-startup-arg="$models_base" --bazel-arg="--registry=$registry" --bazel-arg=--registry=https://bcr.bazel.build \
             //:yang_models_package_test //:yang_models_wheel //:yang_models_pkg
-          bazel mod graph "${options[@]}" > artifacts/module-graph.txt
+          bazel "$models_base" mod graph "${options[@]}" > artifacts/module-graph.txt
           cp MODULE.bazel.lock artifacts/
           if [[ -n "${VS_SCRATCH:-}" ]]; then
             (
@@ -179,17 +182,17 @@ jobs:
               python3 -B -m tools.bazel.ci.vs_python_packages flags --group yang-models \
                 --architecture "${{ matrix.architecture }}" --package "$package" > "$VS_SCRATCH/flags"
               mapfile -t flags < "$VS_SCRATCH/flags"
-              tools/bazel/ci/libteam_draft_bazel.sh test --platforms="$NATIVE_PLATFORM" --host_platform="$NATIVE_PLATFORM" \
+              tools/bazel/ci/libteam_draft_bazel.sh "$image_base" test --platforms="$NATIVE_PLATFORM" --host_platform="$NATIVE_PLATFORM" \
                 "${flags[@]}" --test_output=all \
                 //src/sonic-yang-models:yang_models_package_test
             )
             cp "$GITHUB_WORKSPACE"/bazel-testlogs/src/sonic-yang-models/yang_models_package_test/test.xml artifacts/
             cp "$GITHUB_WORKSPACE/$VS_SCRATCH/download/"{sonic_yang_models-1.0-py3-none-any.whl,yang_models_pkg.tar} artifacts/
           else
-            bazel test "${options[@]}" --test_output=all //:yang_models_package_test
-            bazel build "${options[@]}" //:yang_models_wheel //:yang_models_pkg
+            bazel "$models_base" test "${options[@]}" --test_output=all //:yang_models_package_test
+            bazel "$models_base" build "${options[@]}" //:yang_models_wheel //:yang_models_pkg
             for target in yang_models_wheel yang_models_pkg; do
-              output=$(bazel cquery "${options[@]}" --output=files "//:$target")
+              output=$(bazel "$models_base" cquery "${options[@]}" --output=files "//:$target")
               cp "$output" artifacts/
             done
             cp bazel-testlogs/yang_models_package_test/test.xml artifacts/

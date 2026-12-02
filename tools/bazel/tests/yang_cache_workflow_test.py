@@ -144,7 +144,7 @@ class YangCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(step["env"]["NATIVE_PLATFORM"], "@sonic_build_infra//platforms:${{ matrix.machine }}_trixie")
         machines = {row["architecture"]: row["machine"] for row in job["strategy"]["matrix"]["include"]}
         self.assertEqual(machines, {"amd64": "x86_64", "arm64": "aarch64"})
-        self.assertIn('libteam_draft_bazel.sh test --platforms="$NATIVE_PLATFORM" --host_platform="$NATIVE_PLATFORM"',
+        self.assertIn('libteam_draft_bazel.sh "$image_base" test --platforms="$NATIVE_PLATFORM" --host_platform="$NATIVE_PLATFORM"',
                       step["run"])
 
     def test_actual_setup_reaches_root_query_without_other_home_options(self):
@@ -187,6 +187,7 @@ Path(os.environ['RECORD']).write_text(json.dumps({'argv': args, 'explicit_rc': t
 """)
             recorder.chmod(0o755)
             env = dict(os.environ, HOME=str(home), PATH=str(binary) + os.pathsep + os.environ["PATH"], RECORD=str(record),
+                       image_base="--output_base=" + str(work / "private/image"),
                        BASH_ENV="/dev/null", NATIVE_PLATFORM="@sonic_build_infra//platforms:aarch64_trixie")
             subprocess.run(["bash", "-euc", setup], cwd=work, env=env, check=True)
             user = (work / ".bazelrc.user").read_text()
@@ -203,6 +204,7 @@ Path(os.environ['RECORD']).write_text(json.dumps({'argv': args, 'explicit_rc': t
             subprocess.run(["bash", "-euc", "bash " + command], cwd=work, env=env, check=True)
             observed = json.loads(record.read_text())
             self.assertIn("--nohome_rc", observed["argv"])
+            self.assertIn(env["image_base"], observed["argv"])
             self.assertIn("cquery", observed["argv"])
             self.assertIn("--platforms=" + env["NATIVE_PLATFORM"], observed["argv"])
             self.assertIn("--host_platform=" + env["NATIVE_PLATFORM"], observed["argv"])

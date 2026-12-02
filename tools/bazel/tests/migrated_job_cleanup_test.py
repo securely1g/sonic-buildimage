@@ -63,12 +63,12 @@ class MigratedCleanupTest(unittest.TestCase):
         with mock.patch.object(subject, "repair_workspace") as repair, \
                 mock.patch.object(subject, "servers", return_value=[]), \
                 mock.patch.object(subject, "check_container_users"), \
-                mock.patch.object(subject, "cleanup_host_bases") as bases, \
+                mock.patch.object(subject.subprocess, "run") as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             subject.cleanup(self.home, self.workspace, self.runner_temp, self.directory,
                             host=host, migrated=True)
             repair.assert_called_once_with(self.workspace, self.runner_temp, host)
-            bases.assert_not_called()
+            run.assert_not_called()
 
     def test_success_only_removes_authorized_outputs_and_registered_temp(self):
         retained = [self.workspace / "source", self.root / "nfs-cache",

@@ -263,48 +263,42 @@ class ContainerBazelCleanupTest(unittest.TestCase):
                     self.assertEqual(subject.servers(self.workspace, self.home, self.directory,
                                                      private_home=False), [])
 
-    def test_host_cleanup_removes_only_exact_bases_and_uploaded_yang_artifacts(self):
+    def test_host_cleanup_reclaims_private_yang_bases_and_preserves_relocated_cache(self):
         with mock.patch.dict(os.environ, GITHUB_JOB="package"):
             directory = subject.prepare(self.workspace, self.runner_temp)
-            component = self.workspace / "src/sonic-yang-models"
-            artifacts = component / "artifacts"
+            artifacts = self.workspace / "src/sonic-yang-models/artifacts"
             artifacts.mkdir(parents=True)
             (artifacts / "package.whl").write_bytes(b"published")
-            bases = [self.cache / "bazel/_bazel_user" / ("a" * 32),
-                     self.cache / "bazel/_bazel_user" / ("b" * 32)]
-            other = self.cache / "bazel/_bazel_user" / ("c" * 32)
-            for base in (*bases, other):
+            relocated = self.root / "data-disk/cache"
+            relocated.parent.mkdir(exist_ok=True)
+            self.cache.rename(relocated)
+            self.cache.symlink_to(relocated, target_is_directory=True)
+            for name in ("image", "models"):
+                base = directory / "bazel-startup" / name
                 base.mkdir(parents=True)
-                (base / "data").write_bytes(b"cache")
+                (base / "some-output").touch()
             subject.mark_artifacts(self.workspace, self.runner_temp, directory, self.steps)
-            responses = [subprocess.CompletedProcess([], 0, str(base) + "\n") for base in bases]
             with mock.patch.object(subject, "servers", return_value=[]), \
-                    mock.patch.object(subject, "check_container_users") as guard, \
-                    mock.patch.object(subject.subprocess, "run", side_effect=responses) as run:
+                    mock.patch.object(subject.subprocess, "run") as run, \
+                    mock.patch.object(subject, "check_container_users") as guard:
                 subject.cleanup(self.home, self.workspace, self.runner_temp, directory, host=True)
-            self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list],
-                             [self.workspace, component])
-            self.assertTrue(all(not base.exists() for base in bases))
-            self.assertTrue((other / "data").is_file())
-            self.assertTrue(all((self.cache / name / "data").is_file() for name in subject.LOCAL_CACHES))
+            run.assert_not_called()
+            guard.assert_has_calls([mock.call(directory / "bazel-startup"), mock.call(artifacts),
+                                    mock.call(directory)])
             self.assertFalse(artifacts.exists())
             self.assertFalse(directory.exists())
-            self.assertTrue(self.artifacts.exists())
-            self.assertEqual(guard.call_count, 4)
+            self.assertTrue(all((relocated / name / "data").is_file() for name in subject.LOCAL_CACHES))
 
-    def test_host_cleanup_rejects_broad_output_roots_and_docker_references(self):
-        with mock.patch.object(subject.subprocess, "run", return_value=
-                               subprocess.CompletedProcess([], 0, str(self.cache / "bazel"))):
-            with self.assertRaisesRegex(ValueError, "unexpected host output base"):
-                subject.cleanup_host_bases(self.home, self.workspace, "bazel")
-        base = self.cache / "bazel/_bazel_user" / ("a" * 32)
-        base.mkdir(parents=True)
-        with mock.patch.object(subject.subprocess, "run", return_value=
-                               subprocess.CompletedProcess([], 0, str(base))), \
-                mock.patch.object(subject, "check_container_users", side_effect=ValueError("active Docker")):
-            with self.assertRaisesRegex(ValueError, "active Docker"):
-                subject.cleanup_host_bases(self.home, self.workspace, "bazel")
-        self.assertTrue(base.exists())
+    def test_running_container_prevents_cleanup_of_private_yang_base(self):
+        with mock.patch.dict(os.environ, GITHUB_JOB="package"):
+            directory = subject.prepare(self.workspace, self.runner_temp)
+            base = directory / "bazel-startup/models"
+            base.mkdir(parents=True)
+            with mock.patch.object(subject, "servers", return_value=[]), \
+                    mock.patch.object(subject, "check_container_users", side_effect=ValueError("active Docker")):
+                with self.assertRaisesRegex(ValueError, "active Docker"):
+                    subject.cleanup(self.home, self.workspace, self.runner_temp, directory, host=True)
+            self.assertTrue(base.exists())
 
     def test_registration_rejects_newline_paths(self):
         runner_temp = self.root / "unsafe\npath"
@@ -381,11 +375,9 @@ class ContainerBazelCleanupTest(unittest.TestCase):
                 subject.main()
             with mock.patch.object(sys, "argv", ["cleanup", "--job-directory", str(directory)]), \
                     mock.patch.object(subject, "servers", return_value=[]), \
-                    mock.patch.object(subject, "cleanup_host_bases") as bases, \
                     mock.patch.object(subject, "check_container_users"), \
                     contextlib.redirect_stdout(io.StringIO()):
                 subject.main()
-            bases.assert_called_once_with(self.home, workspace, "bazel")
         self.assertFalse(directory.exists())
         self.assertFalse(artifacts.exists())
         self.assertTrue((self.cache / "bazel/data").is_file())

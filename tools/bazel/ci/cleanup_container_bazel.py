@@ -343,23 +343,6 @@ def cleanup_artifacts(workspace, runner_temp, directory, host=False, migrated=Fa
     remove_selected(runner_temp, (directory.name,), expected={directory.name: identity})
 
 
-def cleanup_host_bases(home, workspace, bazel):
-    for current in (workspace, workspace / "src/sonic-yang-models"):
-        if not current.is_dir():
-            continue
-        result = subprocess.run(
-            [bazel, "--batch", "--ignore_all_rc_files", "info", "output_base"],
-            cwd=current, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            text=True, check=True, timeout=120)
-        base = Path(result.stdout.strip())
-        if (not base.is_absolute() or base.parent.parent != home / ".cache/bazel" or
-                not base.parent.name.startswith("_bazel_") or
-                not re.fullmatch(r"[0-9a-f]{32}", base.name) or ".." in base.parts):
-            raise ValueError("Bazel reported an unexpected host output base")
-        check_container_users(base)
-        remove_selected(base.parent, (base.name,))
-
-
 def repair_workspace(workspace, runner_temp, host):
     workspace, _ = host_paths(workspace, runner_temp)
     check_mounts(workspace)
@@ -383,6 +366,8 @@ def repair_workspace(workspace, runner_temp, host):
 def cleanup(home, workspace, runner_temp, directory, bazel="bazel", host=False, migrated=False):
     job_identity(workspace, runner_temp, directory)
     stop_servers(workspace.resolve(strict=True), home, directory, bazel, private_home=not host)
+    if host and not migrated and (directory / "bazel-startup").exists():
+        check_container_users(directory / "bazel-startup")
     remove_selected(directory, ("bazel-startup",))
     if migrated:
         repair_workspace(workspace, runner_temp, host)
@@ -392,8 +377,6 @@ def cleanup(home, workspace, runner_temp, directory, bazel="bazel", host=False, 
             remove_selected(cache, LOCAL_CACHES)
         else:
             print("No container-local Bazel caches to remove")
-    elif not migrated:
-        cleanup_host_bases(home, workspace, bazel)
     if os.environ["GITHUB_JOB"] in {"archive", "package_amd64"}:
         # Source probes may be interrupted before an artifact upload is eligible.
         remove_selected(directory, ("archive-bazel",))
