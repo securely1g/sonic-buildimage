@@ -207,7 +207,8 @@ jobs:
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.device_data_cache == 'off') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, bazel-x64]
+    # The optional disk boots QEMU on the same worker class as the full VS producer.
+    runs-on: ${{ fromJSON(inputs.t0_disk && '["self-hosted","linux","bazel-x64","vs"]' || '["self-hosted","linux","bazel-x64"]') }}
     # The first native build took 79 minutes; allow time for checks and cleanup.
     timeout-minutes: ${{ inputs.t0_disk && 360 || 120 }}
     container:
