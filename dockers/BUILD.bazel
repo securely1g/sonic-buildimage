@@ -19,3 +19,8 @@ filegroup(
         "//tools/bazel/tests:__pkg__",
     ],
 )
+
+exports_files(
+    ["docker-dhcp-server/kea-dhcp4.conf.j2"],
+    visibility = ["//src/sonic-dhcp-utilities:__pkg__"],
+)
