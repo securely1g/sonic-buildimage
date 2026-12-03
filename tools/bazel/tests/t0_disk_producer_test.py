@@ -87,7 +87,7 @@ assert output_base not in previous, "The boot action must not reuse an increment
 with seen.open("a") as stream:
     stream.write(output_base + "\\n")
 assert "--//tools/bazel/image/vs:kvm_installer=//:target/sonic-vs.bin" in args
-assert "--//tools/bazel/image/vs:kvm_require_acceleration=true" in args
+assert "--//tools/bazel/image/vs:kvm_probe_acceleration=true" in args
 assert "--remote_cache=grpc://cache.test" in args and "--jobs=2" in args
 assert "--remote_upload_local_results=false" in args
 assert "--experimental_remote_downloader=grpc://cache.test" in args
@@ -110,7 +110,7 @@ output = pathlib.Path("image-output").resolve()
 output.write_bytes(b"disk:" + pathlib.Path("target/sonic-vs.bin").read_bytes())
 mode = os.environ.get("BAZEL_RESULT", "success")
 if mode == "failed-action":
-    print("KVM acceleration is required; refusing TCG fallback", file=sys.stderr)
+    print("QEMU accelerator probe failed", file=sys.stderr)
     sys.exit(1)
 if os.environ.get("MUTATE_INSTALLER"):
     pathlib.Path("target/sonic-vs.bin").write_bytes(b"unexpected replacement")
@@ -148,7 +148,7 @@ pathlib.Path(events).write_text(json.dumps({"id": {"targetCompleted": {"label": 
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(artifact.exists())
                     if mode == "failed-action":
-                        self.assertIn("KVM acceleration is required", result.stderr)
+                        self.assertIn("QEMU accelerator probe failed", result.stderr)
 
             for extra in (
                 {},
@@ -168,7 +168,7 @@ pathlib.Path(events).write_text(json.dumps({"id": {"targetCompleted": {"label": 
                                      hashlib.sha256(disk).hexdigest() + "  sonic-vs.img.gz\n")
                     result = run(BAZEL_RESULT="failed-action")
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("KVM acceleration is required", result.stderr)
+                    self.assertIn("QEMU accelerator probe failed", result.stderr)
                     self.assertEqual((artifact / "sonic-vs.img.gz").read_bytes(), disk)
                     shutil.rmtree(artifact)
 

@@ -1,4 +1,4 @@
-"""Install the VS job's existing ONIE installer on its runner, requiring KVM."""
+"""Install the VS job's existing ONIE installer on its runner with the available QEMU accelerator."""
 
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ def main():
     cache_directory = os.environ.get("SONIC_BAZEL_CACHE_SOURCE")
     options = build_container_batch.build_options({
         vs + "kvm_installer": "//:target/sonic-vs.bin",
-        vs + "kvm_require_acceleration": "true",
+        vs + "kvm_probe_acceleration": "true",
     }, "amd64", cache_directory=cache_directory)
     # Extracted repositories can contain absolute symlinks into the slave's
     # output base (e.g. rules_python's bin/python3). Materialize them beside
@@ -42,7 +42,7 @@ def main():
         events = Path(directory) / "disk.jsonl"
         # no-cache on the VM action excludes disk/remote hits, but Bazel's
         # incremental action cache can still skip an up-to-date local output.
-        # Use a private batch invocation so every run checks this runner's KVM.
+        # Use a private batch invocation so every run probes this runner's accelerator.
         subprocess.run([
             bazel, "--batch", "--output_base=" + str(Path(directory) / "bazel"),
             build_container_batch.EXPORT_POLICY, "build", *options,

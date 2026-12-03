@@ -96,8 +96,8 @@ def onie_scratch_disks(directory, media):
     return disks
 
 
-def check_kvm(args):
-    """Prove the action's pinned QEMU can create an accelerated VM before installing."""
+def probe_kvm(args):
+    """Ask the action's pinned QEMU which accelerator runs the VS machine."""
     requests = "\n".join(json.dumps(request) for request in (
         {"execute": "qmp_capabilities"},
         {"execute": "query-kvm", "id": "kvm"},
@@ -106,27 +106,34 @@ def check_kvm(args):
     try:
         result = subprocess.run([
             args.qemu, "-L", args.qemu_data,
-            "-machine", "q35,smm=on,accel=kvm", "-cpu", "qemu64,+ssse3",
+            "-machine", "q35,smm=on,accel=kvm:tcg", "-cpu", "qemu64,+ssse3",
             "-m", "128", "-nodefaults", "-display", "none", "-S", "-qmp", "stdio",
         ], input=requests, capture_output=True, text=True, timeout=30, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", None) or str(error)
-        raise RuntimeError(f"KVM is required for this disk; QEMU's action-local probe failed: {detail}") from None
+        raise RuntimeError(f"QEMU accelerator probe failed: {detail}") from None
     try:
         replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        enabled = any(reply.get("id") == "kvm" and
-                      reply.get("return") == {"enabled": True, "present": True}
-                      for reply in replies)
-    except (ValueError, AttributeError):
-        enabled = False
-    if not enabled:
-        raise RuntimeError("KVM is required for this disk; QEMU did not confirm enabled KVM in the Bazel action")
-    print("VS disk: action-local QEMU confirmed KVM acceleration", flush=True)
+        for reply in replies:
+            if "error" in reply:
+                raise ValueError(f"QMP command failed: {reply['error']}")
+        state, = [reply["return"] for reply in replies if reply.get("id") == "kvm"]
+        enabled, present = state["enabled"], state["present"]
+        if type(enabled) is not bool or type(present) is not bool or (enabled and not present):
+            raise ValueError(f"inconsistent KVM state: {state}")
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError(f"Invalid QMP query-kvm response: {error}") from None
+    accelerator = "kvm" if enabled else "tcg"
+    print(f"VS disk: QMP query-kvm reported present={present}, enabled={enabled}; selected {accelerator}", flush=True)
+    if not enabled and result.stderr.strip():
+        print(result.stderr.strip(), file=sys.stderr, flush=True)
+    return accelerator
 
 
 @contextmanager
-def guest(args, disk, nvram, installing, scratch_disks=()):
-    accelerator = "kvm" if getattr(args, "require_kvm", False) else "kvm:tcg"
+def guest(args, disk, nvram, installing, scratch_disks=(), *, accelerator="kvm:tcg"):
+    stage = "ONIE installation" if installing else "installed SONiC guest"
+    print(f"VS disk: starting {stage} with QEMU accel={accelerator}", flush=True)
     command = [
         "-L", str(args.qemu_data),
         "-machine", "q35,smm=on,accel=" + accelerator, "-m", str(args.guest_memory_mib),
@@ -237,7 +244,7 @@ def report_duration(stage, started):
     print(f"VS disk: {stage} took {time.monotonic() - started:.1f}s", flush=True)
 
 
-def verify_disk(args, disk, scratch, username, password):
+def verify_disk(args, disk, scratch, username, password, *, accelerator="kvm:tcg"):
     """Boot writable scratch copies; first boot must not mutate the published disk or NVRAM."""
     overlay = scratch / "check.qcow2"
     subprocess.run([args.qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2",
@@ -247,7 +254,7 @@ def verify_disk(args, disk, scratch, username, password):
         nvram = scratch / "check-vars.fd"
         shutil.copyfile(args.uefi_vars, nvram)
     boot_start = time.monotonic()
-    with guest(args, overlay, nvram, installing=False) as console:
+    with guest(args, overlay, nvram, installing=False, accelerator=accelerator) as console:
         # check_boot pauses serial logging while sending credentials. Keep the
         # authentication buffer out of errors while preserving kernel boot logs.
         try:
@@ -257,7 +264,7 @@ def verify_disk(args, disk, scratch, username, password):
                             "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id", 'test -d "/lib/modules/$(uname -r)"'):
                 require_command(console, command)
             docker_start = time.monotonic()
-            verify_routing_image(console, require_bundle=args.require_kvm)
+            verify_routing_image(console, require_bundle=args.probe_kvm)
             report_duration("Docker readiness and FRR verification", docker_start)
             require_command(console, "sync")
         except (pexpect.TIMEOUT, pexpect.EOF):
@@ -268,8 +275,7 @@ def verify_disk(args, disk, scratch, username, password):
 
 
 def build_disk(args):
-    if getattr(args, "require_kvm", False):
-        check_kvm(args)
+    accelerator = probe_kvm(args) if args.probe_kvm else "kvm:tcg"
     username = setting(args.config, "DEFAULT_USERNAME")
     password = setting(args.config, "DEFAULT_PASSWORD")
     disk_gib = int(setting(args.image_config, "KVM_IMAGE_DISK_SIZE"))
@@ -280,10 +286,10 @@ def build_disk(args):
             shutil.copyfile(args.qemu_data / "edk2-i386-vars.fd", args.uefi_vars)
         staging = onie_scratch_disks(Path(scratch), args.installer_media)
         install_start = time.monotonic()
-        with guest(args, disk, args.uefi_vars, installing=True, scratch_disks=staging) as console:
+        with guest(args, disk, args.uefi_vars, installing=True, scratch_disks=staging, accelerator=accelerator) as console:
             install_from_onie(console, install_in_rescue=install_onie_media)
         report_duration("ONIE boot and installation", install_start)
-        verify_disk(args, disk, Path(scratch), username, password)
+        verify_disk(args, disk, Path(scratch), username, password, accelerator=accelerator)
         subprocess.run([args.qemu_img, "check", "-f", "qcow2", disk], check=True)
         compression_start = time.monotonic()
         with args.output.open("wb") as compressed:
@@ -304,8 +310,8 @@ def main():
     disk.add_argument("--platform", required=True)
     disk.add_argument("--asics", required=True, type=int, choices=(1, 4, 6))
     disk.add_argument("--uefi-vars", type=Path)
-    disk.add_argument("--require-kvm", action="store_true",
-                      help="Require action-local KVM acceleration for installation and verification")
+    disk.add_argument("--probe-kvm", action="store_true",
+                      help="Choose KVM or TCG once for both T0 boots and verify the Make installer's Docker bundle")
     args = parser.parse_args()
     if args.stage == "media":
         prepare_media(args)
