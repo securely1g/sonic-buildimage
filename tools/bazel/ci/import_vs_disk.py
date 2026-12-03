@@ -19,8 +19,12 @@ from https_download import open_https
 
 ARTIFACT = "sonic-vs-t0-amd64"
 DISK = "sonic-vs.img.gz"
+RELEASE_ASSET_LIMIT = 2**31  # GitHub requires each release asset to be smaller than 2 GiB.
+RELEASE_PART_BYTES = 2**30
 WORKFLOW = ".github/workflows/bazel-oci.yml"
+PR_RUN_TITLE = "VS T0 PR {0} merge {1}"
 JOB = "VS installer in SONiC slave (AMD64)"
+PUBLISH_JOB = "Publish the verified T0 disk for Azure"
 UPLOAD_STEP = "Upload the boot-tested T0 disk"
 STEPS = {
     "Build sonic-vs.bin through the host Make wrapper",
@@ -34,22 +38,71 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def copy_with_hash(source, destination, expected_size):
+def copy_with_hash(source, destination, expected_size, digest):
     size = 0
-    digest = hashlib.sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
         size += len(chunk)
         require(size <= expected_size, "Download exceeds the expected size")
         digest.update(chunk)
         destination.write(chunk)
     require(size == expected_size, "Incomplete download")
-    return digest.hexdigest()
 
 
-def published_run(repository, revision, release, expected_run, api, deadline):
+def download_archive(release, artifact, archive):
+    """Restore the Actions ZIP using the size GitHub reports for the original artifact."""
+    size = artifact["size_in_bytes"]
+    require(type(size) is int and size > 0, "Invalid GitHub artifact size")
+    url = f"{release}/{ARTIFACT}.zip"
+    part_size = size if size < RELEASE_ASSET_LIMIT else RELEASE_PART_BYTES
+    digest = hashlib.sha256()
+    with archive.open("xb") as destination:
+        for index, offset in enumerate(range(0, size, part_size)):
+            asset = url if size < RELEASE_ASSET_LIMIT else f"{url}.part-{index:04d}"
+            with open_release_asset(asset) as source:
+                copy_with_hash(source, destination, min(part_size, size - offset), digest)
+    archive_sha = digest.hexdigest()
+    require("sha256:" + archive_sha == artifact["digest"],
+            "Release ZIP differs from GitHub's artifact SHA-256")
+    return archive_sha
+
+
+def matches_pr_run(run, repository, number, revision, parents):
+    """The title records the immutable merge; a workflow run's linked PR metadata can change later."""
+    base, head = parents
+    repo_id = run["repository"]["id"]
+    return (run["event"] == "pull_request" and run["path"] == WORKFLOW
+            and run["repository"]["full_name"] == repository and (run.get("head_repository") or {}).get("id") == repo_id
+            and run["display_title"] == PR_RUN_TITLE.format(number, revision) and run["head_sha"] == head
+            and any(pr["number"] == number and (pr["base"].get("repo") or {}).get("id") == repo_id
+                    and (pr["head"].get("repo") or {}).get("id") == repo_id and pr["head"]["ref"] == run["head_branch"]
+                    and pr["base"]["sha"] == base and pr["head"]["sha"] == head for pr in run["pull_requests"]))
+
+
+def attempt_jobs(run, api):
+    job_list = f'actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs?per_page=100'
+    response = api(job_list)
+    jobs = response["jobs"]
+    for page in range(2, (response["total_count"] + 99) // 100 + 1):
+        jobs.extend(api(f"{job_list}&page={page}")["jobs"])
+    return jobs
+
+
+def published_run(repository, revision, release, expected_run, api, deadline, expected_pr=None):
     """Wait for a publication from this checkout; only an absent receipt is provisional."""
     receipt = None
     last_unpublished = None
+    checked_attempt = None
+    next_job_check = 0
+    workflow_runs = f"actions/workflows/{Path(WORKFLOW).name}/runs"
+    if expected_pr is not None:
+        require(type(expected_pr) is int and expected_pr > 0, "Invalid expected pull request")
+        merge = api(f"commits/{revision}")
+        parents = [p["sha"] for p in merge["parents"]]
+        require(merge["sha"] == revision and len(parents) == 2, "Expected an Azure PR merge with two parents")
+        lookup = f"{workflow_runs}?event=pull_request&head_sha={parents[1]}&per_page=100"
+    else:
+        # Dispatches on other refs can build a different configuration at the same checkout.
+        lookup = f"{workflow_runs}?event=workflow_dispatch&head_sha={revision}&branch=bazel-t0-{revision}&per_page=1"
     while True:
         if receipt is None:
             try:
@@ -64,24 +117,35 @@ def published_run(repository, revision, release, expected_run, api, deadline):
                 require(type(receipt["run_id"]) is int and receipt["run_id"] > 0
                         and (expected_run is None or receipt["run_id"] == expected_run), "Unexpected producer run ID")
 
+                if expected_pr is not None:
+                    require(receipt.get("pull_request") == expected_pr, "Unexpected producer pull request")
+                    require([receipt.get("base_sha"), receipt.get("head_sha")] == parents,
+                            "Receipt parents differ from the Azure merge commit")
+                else:
+                    require("pull_request" not in receipt, "Expected a tagged dispatch receipt")
         run_id = receipt["run_id"] if receipt is not None else expected_run
         if run_id is not None:
             run = api(f"actions/runs/{run_id}")
             require(run["id"] == run_id, "Unexpected producer run ID")
         else:
-            # A dispatch on any other branch may build a different configuration at this SHA.
-            runs = api(f"actions/workflows/{Path(WORKFLOW).name}/runs?event=workflow_dispatch"
-                       f"&head_sha={revision}&branch=bazel-t0-{revision}&per_page=1")["workflow_runs"]
+            runs = api(lookup)["workflow_runs"]
+            if expected_pr is not None:
+                # Ignore PRs sharing a head commit and previous runs tested against a different base.
+                runs = [r for r in runs if matches_pr_run(r, repository, expected_pr, revision, parents)]
             run = next(iter(runs), None)
 
         status = f"Waiting for a T0 producer for {repository} at {revision}"
         if run is not None:
-            require(run["repository"]["full_name"] == repository
-                    and run["head_repository"]["id"] == run["repository"]["id"]
-                    and run["event"] == "workflow_dispatch" and run["path"] == WORKFLOW,
-                    "Unexpected producer repository or workflow")
-            require(run["head_sha"] == revision, "Workflow dispatch commit differs from the Azure checkout")
-            require(run["head_branch"] == f"bazel-t0-{revision}", "Unexpected T0 producer ref")
+            if expected_pr is not None:
+                require(matches_pr_run(run, repository, expected_pr, revision, parents),
+                        "Workflow run does not match the same-repository pull request and merge")
+            else:
+                require(run["repository"]["full_name"] == repository
+                        and run["head_repository"]["id"] == run["repository"]["id"]
+                        and run["path"] == WORKFLOW and run["event"] == "workflow_dispatch",
+                        "Unexpected producer repository or workflow")
+                require(run["head_sha"] == revision, "Workflow dispatch commit differs from the Azure checkout")
+                require(run["head_branch"] == f"bazel-t0-{revision}", "Unexpected T0 producer ref")
             status = f"https://github.com/{repository}/actions/runs/{run['id']} ({run['status']})"
             if receipt is not None:
                 require(receipt["run_attempt"] == run["run_attempt"], "Release receipt differs from GitHub's attempt")
@@ -95,6 +159,17 @@ def published_run(repository, revision, release, expected_run, api, deadline):
                 require(attempt != last_unpublished, f"Successful producer run {run['id']} has no release receipt")
                 last_unpublished = attempt
                 status += "; waiting for its release receipt"
+            elif expected_pr is not None and run["status"] == "in_progress" and deadline is not None:
+                attempt = (run["id"], run["run_attempt"])
+                now = time.monotonic()
+                if attempt != checked_attempt or now >= next_job_check:
+                    # Unrelated validators may keep a run active after its disk job fails.
+                    for job in attempt_jobs(run, api):
+                        if job["name"] in (JOB, PUBLISH_JOB) and job["status"] == "completed":
+                            require(job["conclusion"] == "success",
+                                    f"Producer run {run['id']}: {job['name']} finished with {job['conclusion']}")
+                    checked_attempt = attempt
+                    next_job_check = now + 600
         if deadline is None:
             raise ValueError(f"Producer has not passed: {status}")
         remaining = deadline - time.monotonic()
@@ -109,7 +184,11 @@ def select_artifact(run, api):
     """Tie the artifact to a successful, boot-tested single-ASIC FIPS/DHCP run."""
     run_id = run["id"]
     run_path = f"actions/runs/{run_id}"
-    jobs = api(f'{run_path}/attempts/{run["run_attempt"]}/jobs?per_page=100')["jobs"]
+    jobs = attempt_jobs(run, api)
+    if run["event"] == "pull_request":
+        # The hosted publisher enforces the repository's opt-in PR branch before it can write a release.
+        require(any(job["name"] == PUBLISH_JOB and job["conclusion"] == "success"
+                    for job in jobs), "Missing successful PR disk publisher")
     producers = [job for job in jobs if job["name"] == JOB and job["conclusion"] == "success"]
     require(len(producers) == 1, "Expected one successful VS installer job")
     job = producers[0]
@@ -192,13 +271,15 @@ def unpack_disk(archive, revision, output):
         checksums = bundle.read("SHA256SUMS").decode("ascii")
         match = re.fullmatch(r"([0-9a-f]{64})  sonic-vs\.img\.gz\n", checksums)
         require(match, "Invalid disk checksum manifest")
+        digest = hashlib.sha256()
         with bundle.open(DISK) as source, (output / DISK).open("xb") as destination:
-            actual = copy_with_hash(source, destination, bundle.getinfo(DISK).file_size)
+            copy_with_hash(source, destination, bundle.getinfo(DISK).file_size, digest)
+        actual = digest.hexdigest()
         require(actual == match[1], "Disk SHA-256 differs from the producer manifest")
     return actual
 
 
-def import_disk(repository, revision, output, *, run_id=None, wait_minutes=0):
+def import_disk(repository, revision, output, *, run_id=None, wait_minutes=0, pull_request=None):
     require(re.fullmatch(r"[A-Za-z0-9-]+/sonic-buildimage", repository), "Invalid producer repository")
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "Expected a full Azure checkout revision")
     release = f"https://github.com/{repository}/releases/download/bazel-t0-{revision}"
@@ -209,16 +290,14 @@ def import_disk(repository, revision, output, *, run_id=None, wait_minutes=0):
         url = f"https://api.github.com/repos/{repository}/{path}"
         return github_json(url, deadline if deadline is not None else time.monotonic() + 60)
 
-    receipt, run = published_run(repository, revision, release, run_id, api, deadline)
+    receipt, run = published_run(repository, revision, release, run_id, api, deadline, pull_request)
     run_id = run["id"]
     artifact, attempt, job_id = select_artifact(run, api)
     require(receipt["artifact_id"] == artifact["id"], "Release receipt differs from GitHub's artifact")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".vs-import-", dir=output.parent) as tmp:
         archive = Path(tmp) / "artifact.zip"
-        with open_release_asset(f"{release}/{ARTIFACT}.zip") as source, archive.open("wb") as destination:
-            digest = copy_with_hash(source, destination, artifact["size_in_bytes"])
-        require("sha256:" + digest == artifact["digest"], "Release ZIP differs from GitHub's artifact SHA-256")
+        digest = download_archive(release, artifact, archive)
         stage = Path(tmp) / "target"
         stage.mkdir()
         disk_sha = unpack_disk(archive, revision, stage)
@@ -237,5 +316,7 @@ if __name__ == "__main__":
     parser.add_argument("--revision", required=True, help="Exact Azure checkout commit")
     parser.add_argument("--output", required=True, type=Path, help="New or empty Azure staging directory")
     parser.add_argument("--wait-minutes", type=int, default=0, help="Minutes to wait for this revision to be published")
+    parser.add_argument("--pull-request", type=int, help="PR number when Azure and the producer share a repository")
     args = parser.parse_args()
-    import_disk(args.repository, args.revision, args.output, run_id=args.run_id, wait_minutes=args.wait_minutes)
+    import_disk(args.repository, args.revision, args.output, run_id=args.run_id, wait_minutes=args.wait_minutes,
+                pull_request=args.pull_request)

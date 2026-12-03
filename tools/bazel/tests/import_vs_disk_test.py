@@ -38,6 +38,8 @@ class ImportDiskTest(unittest.TestCase):
         self.artifact = {"id": 47, "name": importer.ARTIFACT, "expired": False,
                          "created_at": "2026-12-02T08:44:12Z",
                          "workflow_run": {"id": 13, "head_sha": self.revision, "repository_id": 5}}
+        self.merge = {}
+        self.jobs = [self.job]
         self.make_zip()
 
     def make_zip(self, revision=None, disk_sha=None):
@@ -51,24 +53,29 @@ class ImportDiskTest(unittest.TestCase):
         self.zip = stream.getvalue()
         self.artifact.update(digest="sha256:" + hashlib.sha256(self.zip).hexdigest(), size_in_bytes=len(self.zip))
 
-    def run_import(self, *, missing_asset=None, artifacts=None, wait_minutes=0):
+    def run_import(self, *, missing_asset=None, artifacts=None, wait_minutes=0, parts=None, pull_request=None):
         prefix = f"https://api.github.com/repos/{self.repo}/actions/runs/13"
-        reply = {prefix: self.run, prefix + "/attempts/2/jobs?per_page=100": {"jobs": [self.job]},
+        reply = {prefix: self.run, prefix + "/attempts/2/jobs?per_page=100": {"jobs": self.jobs, "total_count": len(self.jobs)},
                  prefix + "/artifacts?name=sonic-vs-t0-amd64&per_page=100": {
                      "artifacts": [self.artifact] if artifacts is None else artifacts}}
         release = f"https://github.com/{self.repo}/releases/download/bazel-t0-{self.revision}/"
+        files = {importer.ARTIFACT + ".zip": self.zip} if parts is None else dict(parts)
+        files["producer.json"] = json.dumps(self.receipt).encode()
+        reply[f"https://api.github.com/repos/{self.repo}/commits/{self.revision}"] = self.merge
         def asset(url):
-            if missing_asset and url == release + missing_asset:
+            self.assertTrue(url.startswith(release))
+            name = url.removeprefix(release)
+            if name == missing_asset or name not in files:
                 raise HTTPError(url, 404, "not published", {}, None)
-            return io.BytesIO({release + "producer.json": json.dumps(self.receipt).encode(),
-                               release + "sonic-vs-t0-amd64.zip": self.zip}[url])
+            return io.BytesIO(files[name])
         def github(url, host, *, timeout, headers):
             self.assertEqual(host, "api.github.com")
             self.assertNotIn("Authorization", headers)
             return io.BytesIO(json.dumps(reply[url]).encode())
         with patch.object(importer, "open_release_asset", asset), patch.object(importer, "open_https", github):
             with redirect_stdout(io.StringIO()):
-                importer.import_disk(self.repo, self.revision, self.target, run_id=13, wait_minutes=wait_minutes)
+                importer.import_disk(self.repo, self.revision, self.target, run_id=13, wait_minutes=wait_minutes,
+                                     pull_request=pull_request)
 
     def test_republish_checked_out_commit_and_disk_in_azure_layout(self):
         """The dispatch and the disk must both match Azure’s checked-out PR merge."""
@@ -78,6 +85,26 @@ class ImportDiskTest(unittest.TestCase):
         self.assertEqual((source["revision"], source["disk_sha256"], source["artifact_id"]),
                          (self.revision, hashlib.sha256(self.disk).hexdigest(), 47))
         self.assertFalse((self.target.parent / "unrelated").exists())
+
+    def test_multipart_mirror_must_reproduce_the_original_actions_zip(self):
+        """Each part must have its expected length and the joined ZIP must match GitHub's digest."""
+        parts = {f"{importer.ARTIFACT}.zip.part-{index:04d}": self.zip[start:start + 64]
+                 for index, start in enumerate(range(0, len(self.zip), 64))}
+        first = f"{importer.ARTIFACT}.zip.part-0000"
+        with patch.object(importer, "RELEASE_ASSET_LIMIT", len(self.zip)), \
+                patch.object(importer, "RELEASE_PART_BYTES", 64):
+            with self.assertRaises(HTTPError):
+                self.run_import(parts=parts, missing_asset=first)
+            for invalid, error in ((parts[first][:-1], "Incomplete download"),
+                                   (parts[first] + b"x", "exceeds the expected size"),
+                                   (b"x" * 64, "artifact SHA-256")):
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    self.run_import(parts={**parts, first: invalid})
+            self.assertFalse(self.target.exists())
+            self.run_import(parts=parts)
+        source = json.loads((self.target / "vs-disk-source.json").read_text())
+        self.assertEqual(source["artifact_sha256"], hashlib.sha256(self.zip).hexdigest())
+        self.assertEqual((self.target / importer.DISK).read_bytes(), self.disk)
 
     def test_rejects_wrong_run_attempt_artifact_or_repository(self):
         for key, value in (("run_id", 300), ("run_attempt", 1), ("artifact_id", 99),
@@ -137,6 +164,67 @@ class ImportDiskTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Disk SHA-256"):
                 self.run_import(wait_minutes=10)
         self.assertFalse(self.target.exists())
+
+    def test_pr_publication_binds_the_actions_head_to_the_azure_merge(self):
+        head, base = "b" * 40, "c" * 40
+        pr = {"number": 42, "head": {"ref": "test-branch", "sha": head, "repo": {"id": 5}},
+              "base": {"sha": base, "repo": {"id": 5}}}
+        self.receipt.update(pull_request=42, base_sha=base, head_sha=head)
+        self.run.update(event="pull_request", head_branch="test-branch", head_sha=head, pull_requests=[pr],
+                        display_title=importer.PR_RUN_TITLE.format(42, self.revision))
+        self.artifact["workflow_run"]["head_sha"] = head
+        self.merge = {"sha": self.revision, "parents": [{"sha": base}, {"sha": head}]}
+        with self.assertRaisesRegex(ValueError, "PR disk publisher"):
+            self.run_import(pull_request=42)
+        self.jobs.append({"name": "Publish the verified T0 disk for Azure", "conclusion": "success"})
+        with self.assertRaisesRegex(ValueError, "producer pull request"):
+            self.run_import(pull_request=43)
+        with patch.dict(self.run["head_repository"], id=77), self.assertRaisesRegex(ValueError, "same-repository"):
+            self.run_import(pull_request=42)
+        with patch.dict(pr["head"]["repo"], id=99), self.assertRaisesRegex(ValueError, "same-repository pull request"):
+            self.run_import(pull_request=42)
+        with patch.dict(self.artifact["workflow_run"], head_sha=self.revision), self.assertRaisesRegex(ValueError, "selected run"):
+            self.run_import(pull_request=42)
+        for parents in ([{"sha": head}], [{"sha": "d" * 40}, {"sha": head}], [{"sha": head}, {"sha": base}]):
+            with self.subTest(parents=parents), patch.dict(self.merge, parents=parents), self.assertRaisesRegex(ValueError, "parents"):
+                self.run_import(pull_request=42)
+        with patch.dict(self.run, event="workflow_dispatch"), self.assertRaisesRegex(ValueError, "same-repository"):
+            self.run_import(pull_request=42)
+        with self.assertRaisesRegex(ValueError, "tagged dispatch receipt"):
+            self.run_import()
+        self.run_import(pull_request=42)
+        self.assertEqual((self.target / importer.DISK).read_bytes(), self.disk)
+
+    def test_pr_wait_ignores_unrelated_runs_and_reports_a_matching_failure_before_publication(self):
+        base, head = "b" * 40, "c" * 40
+        merge = {"sha": self.revision, "parents": [{"sha": base}, {"sha": head}]}
+        pr = {"number": 42, "base": {"sha": base, "repo": {"id": 5}},
+              "head": {"sha": head, "ref": "pilot", "repo": {"id": 5}}}
+        failed = dict(self.run, event="pull_request", head_sha=head, head_branch="pilot", pull_requests=[pr],
+                      display_title=importer.PR_RUN_TITLE.format(42, self.revision), conclusion="failure")
+        irrelevant = [
+            dict(failed, display_title=importer.PR_RUN_TITLE.format(42, "e" * 40)),
+            dict(failed, pull_requests=[dict(pr, number=51)]),
+            dict(failed, head_repository=None),
+            dict(failed, pull_requests=[dict(pr, base={"sha": "d" * 40, "repo": {"id": 5}})]),
+        ]
+        api = Mock(side_effect=[merge, {"workflow_runs": irrelevant}, {"workflow_runs": [*irrelevant, failed]}])
+        with patch.object(importer, "producer_receipt", side_effect=HTTPError("receipt", 404, "pending", {}, None)), \
+                patch.object(importer.time, "sleep") as sleep, redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "Producer run 13 has not passed .failure"):
+            importer.published_run(self.repo, self.revision, "release", None, api, float("inf"), expected_pr=42)
+        sleep.assert_called_once_with(120)
+        lookup = f"actions/workflows/bazel-oci.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+        self.assertEqual(api.call_args_list, [call(f"commits/{self.revision}"), call(lookup), call(lookup)])
+
+        # Other CI can keep the run active even though this attempt can no longer publish its disk.
+        running = dict(failed, status="in_progress", conclusion=None)
+        jobs = [{"name": importer.JOB, "status": "completed", "conclusion": "failure"}]
+        api = Mock(side_effect=[merge, {"workflow_runs": [running]}, {"jobs": jobs, "total_count": 1}])
+        with patch.object(importer, "producer_receipt", side_effect=HTTPError("receipt", 404, "pending", {}, None)), \
+                patch.object(importer.time, "sleep", side_effect=AssertionError("failed disk cannot be published")), \
+                self.assertRaisesRegex(ValueError, "finished with failure"):
+            importer.published_run(self.repo, self.revision, "release", None, api, float("inf"), expected_pr=42)
 
     def test_rejects_pr_head_dispatch_for_azure_merge(self):
         # A correct-looking revision.txt alone cannot authorize a different workflow commit.

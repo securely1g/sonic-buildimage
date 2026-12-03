@@ -18,7 +18,11 @@ stages:
       fetchDepth: 1
     - bash: |
         set -euo pipefail
-        python3 tools/bazel/ci/import_vs_disk.py \
+        pr_args=()
+        if [[ "$BUILD_REASON" == PullRequest && "$BUILD_REPOSITORY_NAME" == "$PRODUCER_REPOSITORY" ]]; then
+          pr_args+=(--pull-request "${SYSTEM_PULLREQUEST_PULLREQUESTNUMBER:?}")
+        fi
+        python3 tools/bazel/ci/import_vs_disk.py "${pr_args[@]}" \
           --repository "$PRODUCER_REPOSITORY" --revision "$BUILD_SOURCEVERSION" \
           --wait-minutes 330 --output "$BUILD_ARTIFACTSTAGINGDIRECTORY/target"
       displayName: Wait for the GitHub disk and verify its revision and checksum
