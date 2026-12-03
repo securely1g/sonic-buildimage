@@ -21,9 +21,22 @@ MIB = 1024 * 1024
 # The published VM has no testbed interfaces or neighbors yet. Validate the
 # routing image selected by its package database (including debug builds).
 # The downstream KVM jobs provision T0/T1 before exercising routing.
-ROUTING_IMAGE = (
-    """docker image inspect "$(jq -er '.["fpm-frr"] | select(.installed) | .repository' """
-    """/var/lib/sonic-package-manager/packages.json):latest" >/dev/null"""
+ROUTING_REPO = """jq -er '.["fpm-frr"] | select(.installed) | .repository' /var/lib/sonic-package-manager/packages.json"""
+ROUTING_IMAGE = f'repo=$({ROUTING_REPO}) && docker image inspect -- "$repo:latest" >/dev/null'
+INVENTORY = "/usr/share/sonic/docker-image-inventory.json"
+RECEIPT = "/var/lib/docker/.sonic-images-loaded"
+BOOT_BUNDLE = f"test -e {INVENTORY} || test -x /usr/lib/docker/sonic-load-images"
+DOCKER_START_STATE = (
+    'case "$(systemctl show docker.service -p ActiveState --value)" in '
+    "active) true ;; activating|inactive) (exit 75) ;; *) false ;; esac"
+)
+VERIFIED_ROUTING_IMAGE = (
+    f'checksum=$(sha256sum {INVENTORY}) && receipt=$(sudo -n cat {RECEIPT}) && '
+    'test "${checksum%% *}" = "$receipt" && '
+    f'repo=$({ROUTING_REPO}) && '
+    f"""expected=$(jq -er --arg tag "$repo:latest" '.[$tag]' {INVENTORY}) && """
+    """actual=$(docker image inspect --format '{{.Id}}' -- "$repo:latest") && """
+    'test "$actual" = "$expected"'
 )
 
 
@@ -133,16 +146,36 @@ def checked_command(console, command):
 
 
 def require_command(console, command):
-    # Docker starts after the first-boot console becomes available.
-    wait = 600 if command == ROUTING_IMAGE else 0
-    deadline = time.monotonic() + wait
+    status = checked_command(console, command)
+    if status:
+        raise RuntimeError(f"VM command failed with status {status}: {command}")
+
+
+def verify_routing_image(console):
+    """Wait for the installed Docker store, then check its configured FRR image."""
+    bundle = checked_command(console, BOOT_BUNDLE) == 0
+    # A cold boot bundle took over 14 minutes to import under QEMU TCG.
+    # The daemon accepts requests during ExecStartPost, before tags are ready.
+    deadline = time.monotonic() + (3600 if bundle else 600)
+    probe = DOCKER_START_STATE if bundle else ROUTING_IMAGE
     while True:
-        status = checked_command(console, command)
+        status = checked_command(console, probe)
         if status == 0:
-            return
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"VM command failed with status {status}: {command}")
-        time.sleep(5)
+            if not bundle or checked_command(console, VERIFIED_ROUTING_IMAGE) == 0:
+                return
+            break
+        if (bundle and status != 75) or time.monotonic() >= deadline:
+            break
+        time.sleep(15)
+
+    for diagnostic in (
+        "systemctl show docker.service -p ActiveState -p SubState -p Result",
+        "sudo -n journalctl -b -u docker.service -n 25 --no-pager",
+        f"sudo -n ls -lh /var/lib/docker/sonic-images.tar.gz {RECEIPT}",
+        "df -h /var/lib/docker",
+    ):
+        checked_command(console, diagnostic)
+    raise RuntimeError("VS guest failed to load or verify the installed FRR image")
 
 
 def install_onie_media(console):
@@ -184,7 +217,9 @@ def verify_disk(args, disk, scratch, username, password):
                        commands=("uptime", "mountpoint -q /host",
                                  "test -s /etc/sonic/sonic_version.yml",
                                  "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id",
-                                 'test -d "/lib/modules/$(uname -r)"', ROUTING_IMAGE, "sync"))
+                                 'test -d "/lib/modules/$(uname -r)"'))
+            verify_routing_image(console)
+            require_command(console, "sync")
         except (pexpect.TIMEOUT, pexpect.EOF):
             raise RuntimeError("VS guest did not complete its login and CLI checks") from None
         require_command(console, f"grep -Fxq onie_platform={args.platform} /host/machine.conf")

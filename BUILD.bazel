@@ -50,6 +50,9 @@ exports_files([
     "platform/vs/dash-engine.service",
 ])
 
+# The VS producer can install its completed ONIE installer into a Bazel KVM disk.
+exports_files(["target/sonic-vs.bin"], visibility = ["//tools/bazel/image/vs:__pkg__"])
+
 # Run the same ONIE menu selections and SONiC login checks on the serial
 # console for both the Make and Bazel disk producers.
 py_library(
