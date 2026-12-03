@@ -14,6 +14,7 @@ import unittest
 
 import yaml
 
+from tools.bazel.ci import import_vs_disk
 from tools.bazel.ci.vs_probe_policy import FAMILIES
 from tools.bazel.ci.vs_standalone_probes import STANDALONE_IMAGES
 
@@ -23,14 +24,30 @@ ROOT = Path(__file__).resolve().parents[3]
 class VerificationWorkflowTest(unittest.TestCase):
     def test_public_mirror_copies_the_producer_zip_only_after_verification(self):
         """Exercise the hosted publisher without making a release or opening the disk ZIP."""
-        jobs = yaml.safe_load((ROOT / ".github/workflows/bazel-image-rules.yml").read_text())["jobs"]
+        jobs = yaml.safe_load((ROOT / import_vs_disk.WORKFLOW).read_text())["jobs"]
+        producer = jobs["vs_container"]
+        self.assertEqual(producer["name"], import_vs_disk.JOB)
+        steps = {step["name"]: step for step in producer["steps"] if "name" in step}
+        self.assertLessEqual(import_vs_disk.STEPS, steps.keys())
+        upload = steps[import_vs_disk.UPLOAD_STEP]
+        self.assertEqual(upload["with"]["name"], import_vs_disk.ARTIFACT)
+        # upload-artifact strips the common parent; Azure reads these three files at the ZIP root.
+        files = [Path(line) for line in upload["with"]["path"].splitlines()]
+        self.assertEqual({p.name for p in files}, {"sonic-vs.img.gz", "revision.txt", "SHA256SUMS"})
+        self.assertEqual(len({p.parent for p in files}), 1)
+        for output, field in (("t0_artifact_id", "artifact-id"), ("t0_artifact_digest", "artifact-digest")):
+            self.assertEqual(producer["outputs"][output], "${{ steps." + upload["id"] + ".outputs." + field + " }}")
         job = jobs["publish-t0-disk"]
+        self.assertEqual(set(job["needs"]), {"vs_container", "archive_acceptance"})
+        self.assertIn("needs.archive_acceptance.result == 'success'", job["if"])
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "write"})
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.t0_disk", job["if"])
         self.assertIn("github.ref == format('refs/tags/bazel-t0-{0}', github.sha)", job["if"])
         step, = job["steps"]
         self.assertNotIn("uses", step)
+        self.assertEqual(step["env"]["ARTIFACT_ID"], "${{ needs.vs_container.outputs.t0_artifact_id }}")
+        self.assertEqual(step["env"]["UPLOAD_DIGEST"], "${{ needs.vs_container.outputs.t0_artifact_digest }}")
         repository = "securely1g/sonic-buildimage"
         sha = "a" * 40
         data = b"unchanged Actions ZIP bytes"

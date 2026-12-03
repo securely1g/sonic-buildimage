@@ -2279,3 +2279,49 @@ jobs:
           test "$ARM64_PACKAGES" = success && test "$AMD64_PACKAGES" = success &&
           test "$KERNEL" = success && test "$FRR_PYTHON" = success &&
           test "$PRODUCER" = success && test "$INSTALLER" = success && test "$VALIDATION" = success
+
+  publish-t0-disk:
+    name: Publish the verified T0 disk for Azure
+    # Azure requires a successful workflow before consuming this immutable release.
+    needs: [vs_container, archive_acceptance]
+    if: >-
+      !cancelled() && needs.vs_container.result == 'success' && needs.archive_acceptance.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.t0_disk && !inputs.enable_debug_layer &&
+      (github.repository == 'securely1g/sonic-buildimage' || github.repository == 'sonic-net/sonic-buildimage') &&
+      github.ref == format('refs/tags/bazel-t0-{0}', github.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # Keep the write token on a hosted runner. It only copies opaque bytes.
+      - name: Publish the original Actions ZIP and producer receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.vs_container.outputs.t0_artifact_id }}
+          UPLOAD_DIGEST: ${{ needs.vs_container.outputs.t0_artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/tags/bazel-t0-$GITHUB_SHA" && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          tag="bazel-t0-$GITHUB_SHA"
+          api="repos/$GITHUB_REPOSITORY"
+          archive=sonic-vs-t0-amd64.zip
+          digest=${UPLOAD_DIGEST#sha256:}
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          gh api "$api/actions/artifacts/$ARTIFACT_ID" | jq -e --arg digest "sha256:$digest" '
+            .name == "sonic-vs-t0-amd64" and .expired == false and .digest == $digest and
+            .id == (env.ARTIFACT_ID | tonumber) and .workflow_run.id == (env.GITHUB_RUN_ID | tonumber) and
+            .workflow_run.repository_id == (env.GITHUB_REPOSITORY_ID | tonumber) and
+            .workflow_run.head_sha == env.GITHUB_SHA'
+          gh api "$api/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+          jq -n '{repository: env.GITHUB_REPOSITORY, revision: env.GITHUB_SHA,
+            run_id: (env.GITHUB_RUN_ID | tonumber), run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber),
+            artifact_id: (env.ARTIFACT_ID | tonumber)}' > producer.json
+          [[ "$(gh api "$api/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          # gh stages both assets in a draft and publishes only after both uploads succeed.
+          gh release create "$tag" "$archive" producer.json --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Single-ASIC T0 disk for $GITHUB_SHA" --notes "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

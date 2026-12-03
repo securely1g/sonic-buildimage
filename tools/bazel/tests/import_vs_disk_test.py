@@ -43,11 +43,10 @@ class ImportDiskTest(unittest.TestCase):
     def make_zip(self, revision=None, disk_sha=None):
         stream = io.BytesIO()
         with ZipFile(stream, "w") as bundle:
-            prefix = importer.PREFIX
-            bundle.writestr(prefix + importer.DISK, self.disk)
-            bundle.writestr(prefix + "revision.txt", (revision or self.revision) + "\n")
+            bundle.writestr(importer.DISK, self.disk)
+            bundle.writestr("revision.txt", (revision or self.revision) + "\n")
             sha = disk_sha or hashlib.sha256(self.disk).hexdigest()
-            bundle.writestr(prefix + "SHA256SUMS", f"{sha}  sonic-vs.img.gz\n")
+            bundle.writestr("SHA256SUMS", f"{sha}  sonic-vs.img.gz\n")
             bundle.writestr("../unrelated", "never extracted")
         self.zip = stream.getvalue()
         self.artifact.update(digest="sha256:" + hashlib.sha256(self.zip).hexdigest(), size_in_bytes=len(self.zip))
@@ -110,8 +109,8 @@ class ImportDiskTest(unittest.TestCase):
                     self.run_import()
         self.assertFalse(self.target.exists())
 
-    def test_rejects_skipped_boot_and_wrong_workflow(self):
-        with patch.dict(self.run, path=".github/workflows/other.yml"), self.assertRaises(ValueError):
+    def test_rejects_skipped_boot_and_the_standalone_installer_workflow(self):
+        with patch.dict(self.run, path=".github/workflows/bazel-image-rules.yml"), self.assertRaises(ValueError):
             self.run_import()
         step = next(step for step in self.job["steps"] if step["name"] == "Install and boot the T0 disk")
         with patch.dict(step, conclusion="skipped"), self.assertRaisesRegex(ValueError, "producer steps"):

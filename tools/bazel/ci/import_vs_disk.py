@@ -19,14 +19,11 @@ from https_download import open_https
 
 ARTIFACT = "sonic-vs-t0-amd64"
 DISK = "sonic-vs.img.gz"
-PREFIX = "artifacts/t0/"
-WORKFLOW = ".github/workflows/bazel-image-rules.yml"
-JOB = "Native Bazel VS installer (AMD64)"
-UPLOAD_STEP = "Retain the acceptance results"
+WORKFLOW = ".github/workflows/bazel-oci.yml"
+JOB = "VS installer in SONiC slave (AMD64)"
+UPLOAD_STEP = "Upload the boot-tested T0 disk"
 STEPS = {
-    "Select the Azure T0 installer configuration",
-    "Build the complete VS AMD64 Trixie FIPS DASH runtime installer",
-    "Verify the produced installer contents and installation layout",
+    "Build sonic-vs.bin through the host Make wrapper",
     "Install and boot the T0 disk",
     UPLOAD_STEP,
 }
@@ -62,7 +59,7 @@ def select_artifact(repository, run_id, revision, api):
             f"Producer run {run_id} has not passed ({run['status']}, {run['conclusion']})")
     jobs = api(f'{run_path}/attempts/{run["run_attempt"]}/jobs?per_page=100')["jobs"]
     producers = [job for job in jobs if job["name"] == JOB and job["conclusion"] == "success"]
-    require(len(producers) == 1, "Expected one successful native VS installer job")
+    require(len(producers) == 1, "Expected one successful VS installer job")
     job = producers[0]
     successful = {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
     require(STEPS <= successful, f"Missing successful producer steps: {sorted(STEPS - successful)}")
@@ -135,16 +132,16 @@ def unpack_disk(archive, revision, output):
     with ZipFile(archive) as bundle:
         names = bundle.namelist()
         for leaf in ("revision.txt", "SHA256SUMS", DISK):
-            require(names.count(PREFIX + leaf) == 1, f"Missing or duplicate {leaf} in T0 artifact")
+            require(names.count(leaf) == 1, f"Missing or duplicate {leaf} in T0 artifact")
         for leaf in ("revision.txt", "SHA256SUMS"):
-            require(bundle.getinfo(PREFIX + leaf).file_size <= 256, f"Oversized {leaf}")
-        require(bundle.read(PREFIX + "revision.txt") == (revision + "\n").encode(),
+            require(bundle.getinfo(leaf).file_size <= 256, f"Oversized {leaf}")
+        require(bundle.read("revision.txt") == (revision + "\n").encode(),
                 "Disk source revision differs from the Azure checkout")
-        checksums = bundle.read(PREFIX + "SHA256SUMS").decode("ascii")
+        checksums = bundle.read("SHA256SUMS").decode("ascii")
         match = re.fullmatch(r"([0-9a-f]{64})  sonic-vs\.img\.gz\n", checksums)
         require(match, "Invalid disk checksum manifest")
-        with bundle.open(PREFIX + DISK) as source, (output / DISK).open("xb") as destination:
-            actual = copy_with_hash(source, destination, bundle.getinfo(PREFIX + DISK).file_size)
+        with bundle.open(DISK) as source, (output / DISK).open("xb") as destination:
+            actual = copy_with_hash(source, destination, bundle.getinfo(DISK).file_size)
         require(actual == match[1], "Disk SHA-256 differs from the producer manifest")
     return actual
 
