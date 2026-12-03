@@ -70,6 +70,38 @@ class KvmDiskTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "status 17"):
             build_kvm.require_command(console, "false")
 
+    def test_waits_for_slow_first_boot_import(self):
+        """A cold bundle can take over ten minutes before Docker publishes its tags."""
+        console = mock.Mock()
+        with mock.patch.object(build_kvm, "checked_command", side_effect=[0, 75, 75, 0, 0]) as check, \
+                mock.patch.object(build_kvm.time, "monotonic", side_effect=[0, 400, 900]), \
+                mock.patch.object(build_kvm.time, "sleep"):
+            build_kvm.verify_routing_image(console)
+        self.assertEqual([call.args[1] for call in check.call_args_list],
+                         [build_kvm.BOOT_BUNDLE, *[build_kvm.DOCKER_START_STATE] * 3,
+                          build_kvm.VERIFIED_ROUTING_IMAGE])
+
+    def test_failed_import_or_wrong_image_blocks_publication(self):
+        """A failed service or an incorrect receipt/image emits diagnostics immediately."""
+        for statuses in ([0, 1], [0, 0, 1]):
+            with self.subTest(statuses=statuses):
+                with mock.patch.object(build_kvm, "checked_command", side_effect=[*statuses, 0, 0, 0, 0]) as check, \
+                        mock.patch.object(build_kvm.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError, "FRR image"):
+                        build_kvm.verify_routing_image(mock.Mock())
+                sleep.assert_not_called()
+                diagnostics = [call.args[1] for call in check.call_args_list[len(statuses):]]
+                self.assertTrue(any("journalctl" in cmd for cmd in diagnostics))
+                self.assertTrue(any(build_kvm.RECEIPT in cmd for cmd in diagnostics))
+
+    def test_preloaded_store_checks_frr_without_a_bundle(self):
+        """A preloaded image can pass without the optional loader, receipt or inventory."""
+        console = mock.Mock()
+        with mock.patch.object(build_kvm, "checked_command", side_effect=[1, 0]) as check:
+            build_kvm.verify_routing_image(console)
+        self.assertEqual(check.call_args_list, [mock.call(console, build_kvm.BOOT_BUNDLE),
+                                               mock.call(console, build_kvm.ROUTING_IMAGE)])
+
     def test_install_scratch_scales_with_selected_media(self):
         """Debug and Kubernetes installers get private sparse staging and swap of the same capacity."""
         with tempfile.TemporaryDirectory() as directory:
