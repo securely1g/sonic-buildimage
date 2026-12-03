@@ -27,6 +27,10 @@ on:
         description: Run source and packaging tests without building or validating VS containers
         type: boolean
         default: true
+      t0_disk:
+        description: Install the runtime VS installer into a single-ASIC T0 disk (requires skip_vs=false)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -1012,6 +1016,8 @@ jobs:
       python_packages_artifact_id: ${{ steps.vs_python_packages_upload.outputs.artifact-id }}
       kernel_artifact_id: ${{ steps.vs_kernel_upload.outputs.artifact-id }}
       installer_artifact_id: ${{ steps.vs_installer_upload.outputs.artifact-id }}
+      t0_artifact_id: ${{ steps.t0_disk_upload.outputs.artifact-id }}
+      t0_artifact_digest: ${{ steps.t0_disk_upload.outputs.artifact-digest }}
       debug_layer: ${{ steps.bundles.outputs.debug_layer }}
     if: >-
       ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
@@ -1306,6 +1312,7 @@ jobs:
       - name: Build sonic-vs.bin through the host Make wrapper
         id: native_build
         env:
+          SONIC_VS_T0_DISK: ${{ inputs.t0_disk && '1' || '0' }}
           # The labeled cleanup step removes the stopped builder after artifact publication.
           SONIC_VS_DEFER_BUILDER_CLEANUP: "y"
           DOCKER_LOAD_ON_BOOT: "y"
@@ -1334,6 +1341,34 @@ jobs:
           test -s target/sonic-vs.bin
           test -s target/sonic-vs.bin.dockers
           test "$(git rev-parse HEAD)" = "$(cat artifacts/vs/build-revision.txt)"
+
+      - name: Install and boot the T0 disk
+        if: inputs.t0_disk
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$(cat artifacts/vs/build-revision.txt)"
+          sha256sum target/sonic-vs.bin > artifacts/vs/t0-installer.sha256
+          make -f Makefile.work BLDENV=trixie sonic-slave-run \
+            SONIC_BUILDER_EXTRA_CMDLINE="--label $SONIC_CI_CONTAINER_LABEL -e BAZEL -e BAZEL_CONTAINER_ARGS" \
+            SONIC_RUN_CMDS='python3 -B -m tools.bazel.ci.build_t0_disk'
+          sha256sum --check artifacts/vs/t0-installer.sha256
+          cp artifacts/vs/build-revision.txt artifacts/t0/revision.txt
+          (cd artifacts/t0 && sha256sum sonic-vs.img.gz > SHA256SUMS)
+
+      - name: Upload the boot-tested T0 disk
+        id: t0_disk_upload
+        if: inputs.t0_disk
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sonic-vs-t0-amd64
+          path: |
+            vs-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/t0/sonic-vs.img.gz
+            vs-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/t0/revision.txt
+            vs-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/t0/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
 
       - name: Check resolved VS registries and source archives
         run: python3 -B -m tools.bazel.ci.check_registry_sources MODULE.bazel.lock
