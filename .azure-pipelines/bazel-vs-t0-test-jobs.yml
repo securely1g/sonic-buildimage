@@ -1,0 +1,25 @@
+jobs:
+- job: t0_elastictest
+  displayName: Single-ASIC T0 BGP and static-route forwarding
+  pool: sonic-ubuntu-1c-2
+  timeoutInMinutes: 480
+  variables:
+    sonicMgmtCommit: $[ resources.repositories['sonic-mgmt'].version ]
+  steps:
+  - checkout: sonic-mgmt
+    clean: true
+    fetchDepth: 1
+  - template: .azure-pipelines/run-test-elastictest-template.yml@sonic-mgmt
+    parameters:
+      TOPOLOGY: t0
+      NUM_ASIC: 1
+      MIN_WORKER: '1'
+      MAX_WORKER: '1'
+      TEST_PLAN_NUM: '1'
+      KVM_BUILD_ID: $(Build.BuildId)
+      KVM_IMAGE_BUILD_PIPELINE_ID: $(System.DefinitionId)
+      MGMT_BRANCH: master
+      MGMT_COMMIT_HASH: $(sonicMgmtCommit)
+      SCRIPTS: bgp/test_bgp_fact.py,route/test_static_route.py::test_static_route
+      STOP_ON_FAILURE: 'True'
+      EXPECTED_RESULT: SUCCESS
