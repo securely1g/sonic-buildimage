@@ -441,9 +441,12 @@ with the native AMD64 Trixie VS configuration, Bazel, FIPS and DASH enabled.
 The **Build sonic-vs.bin through the host Make wrapper** step ends when Make
 finishes producing the ONIE installer and its selected container archives.
 It does not request those archives again or run the post-build validators.
-This target does not require KVM. BIOS/UEFI VM disk generation and guest boot
-checks belong to `target/sonic-vs.img.gz` and are not exercised by this `.bin`
-CI path. The separate VM target retains those checks.
+When the single-ASIC T0 disk is enabled, the next step passes that exact
+installer to Bazel on the self-hosted runner. QEMU probes KVM inside the disk
+action. Both the ONIE installation and the installed SONiC guest use KVM when
+available, or TCG software emulation otherwise. The log records the accelerator
+for each boot. The job uploads `sonic-vs.img.gz` after verifying the guest's
+Docker import receipt, FRR image ID and disk integrity.
 
 Native VS CI enables `SONIC_VS_RFS_HANDOFF=1` for a job-local handoff of a
 freshly built stage-one rootfs. The wrapper creates private staging for each

@@ -14,6 +14,7 @@ import unittest
 
 import yaml
 
+from tools.bazel.ci import import_vs_disk
 from tools.bazel.ci.vs_probe_policy import FAMILIES
 from tools.bazel.ci.vs_standalone_probes import STANDALONE_IMAGES
 
@@ -23,14 +24,38 @@ ROOT = Path(__file__).resolve().parents[3]
 class VerificationWorkflowTest(unittest.TestCase):
     def test_public_mirror_copies_the_producer_zip_only_after_verification(self):
         """Exercise the hosted publisher without making a release or opening the disk ZIP."""
-        jobs = yaml.safe_load((ROOT / ".github/workflows/bazel-image-rules.yml").read_text())["jobs"]
+        workflow = yaml.safe_load((ROOT / import_vs_disk.WORKFLOW).read_text())
+        self.assertIn(f"format('{import_vs_disk.PR_RUN_TITLE}', github.event.pull_request.number, github.sha)",
+                      workflow["run-name"])
+        self.assertIn("|| ' '", workflow["run-name"])  # Preserve GitHub's event-specific titles for ordinary runs.
+        jobs = workflow["jobs"]
+        producer = jobs["vs_container"]
+        self.assertEqual(producer["name"], import_vs_disk.JOB)
+        steps = {step["name"]: step for step in producer["steps"] if "name" in step}
+        self.assertLessEqual(import_vs_disk.STEPS, steps.keys())
+        upload = steps[import_vs_disk.UPLOAD_STEP]
+        self.assertEqual(upload["with"]["name"], import_vs_disk.ARTIFACT)
+        # upload-artifact strips the common parent; Azure reads these three files at the ZIP root.
+        files = [Path(line) for line in upload["with"]["path"].splitlines()]
+        self.assertEqual({p.name for p in files}, {"sonic-vs.img.gz", "revision.txt", "SHA256SUMS"})
+        self.assertEqual(len({p.parent for p in files}), 1)
+        for output, field in (("t0_artifact_id", "artifact-id"), ("t0_artifact_digest", "artifact-digest")):
+            self.assertEqual(producer["outputs"][output], "${{ steps." + upload["id"] + ".outputs." + field + " }}")
         job = jobs["publish-t0-disk"]
+        self.assertEqual(set(job["needs"]), {"vs_container", "archive_acceptance"})
+        self.assertIn("needs.archive_acceptance.result == 'success'", job["if"])
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "write"})
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.t0_disk", job["if"])
         self.assertIn("github.ref == format('refs/tags/bazel-t0-{0}', github.sha)", job["if"])
+        self.assertIn("github.event_name == 'pull_request' && github.repository == 'securely1g/sonic-buildimage'", job["if"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+        self.assertIn("vars.BAZEL_VS_T0_PR_BRANCH != ''", job["if"])
+        self.assertIn("github.event.pull_request.head.ref == vars.BAZEL_VS_T0_PR_BRANCH", job["if"])
         step, = job["steps"]
         self.assertNotIn("uses", step)
+        self.assertEqual(step["env"]["ARTIFACT_ID"], "${{ needs.vs_container.outputs.t0_artifact_id }}")
+        self.assertEqual(step["env"]["UPLOAD_DIGEST"], "${{ needs.vs_container.outputs.t0_artifact_digest }}")
         repository = "securely1g/sonic-buildimage"
         sha = "a" * 40
         data = b"unchanged Actions ZIP bytes"
@@ -45,13 +70,16 @@ class VerificationWorkflowTest(unittest.TestCase):
                   "api "*"/actions/artifacts/47") cat metadata ;;
                   "api "*"/actions/artifacts/47/zip") cat original.zip ;;
                   "api "*"/commits/bazel-t0-$GITHUB_SHA") echo "$TAG_SHA" ;;
+                  "api "*"/commits/$GITHUB_SHA") cat merge.json ;;
+                  "api "*"/git/matching-refs/tags/bazel-t0-$GITHUB_SHA") cat refs.json ;;
+                  "api "*"/git/refs") printf '%s\\n' "$@" > created-ref ;;
                   "release create") printf '%s\\n' "$@" > published ;;
                   *) exit 1 ;;
                 esac
                 """))
             fake_gh.chmod(0o755)
             env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", GITHUB_SHA=sha, TAG_SHA=sha,
-                       GITHUB_REF=f"refs/tags/bazel-t0-{sha}", GITHUB_REPOSITORY=repository,
+                       GITHUB_REF=f"refs/tags/bazel-t0-{sha}", GITHUB_REPOSITORY=repository, GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_RUN_ID="13", GITHUB_RUN_ATTEMPT="2", GITHUB_REPOSITORY_ID="5",
                        GITHUB_SERVER_URL="https://github.com", ARTIFACT_ID="47", UPLOAD_DIGEST=digest)
             (work / "metadata").write_text(json.dumps({"name": "sonic-vs-t0-amd64", "expired": False,
@@ -65,6 +93,30 @@ class VerificationWorkflowTest(unittest.TestCase):
             self.assertNotEqual(publish(UPLOAD_DIGEST="b" * 64).returncode, 0)
             self.assertNotEqual(publish(TAG_SHA="c" * 40).returncode, 0)
             self.assertFalse((work / "published").exists())
+            # A PR artifact is recorded against its head, although the checked-out revision is its merge.
+            head, base = "b" * 40, "c" * 40
+            pr_env = dict(PR_HEAD_SHA=head, PR_BASE_SHA=base, PR_NUMBER="42", GITHUB_EVENT_NAME="pull_request",
+                          GITHUB_REF="refs/pull/42/merge")
+            (work / "refs.json").write_text("[]")
+            metadata = json.loads((work / "metadata").read_text())
+            (work / "merge.json").write_text(json.dumps({"sha": sha, "parents": [{"sha": base}, {"sha": head}]}))
+            self.assertNotEqual(publish(**pr_env).returncode, 0)  # Artifact is still tied to the wrong head.
+            metadata["workflow_run"]["head_sha"] = head
+            (work / "metadata").write_text(json.dumps(metadata))
+            self.assertNotEqual(publish(**dict(pr_env, PR_BASE_SHA="d" * 40)).returncode, 0)
+            self.assertFalse((work / "created-ref").exists())
+            result = publish(**pr_env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads((work / "producer.json").read_text())
+            self.assertEqual((receipt["pull_request"], receipt["base_sha"], receipt["head_sha"]), (42, base, head))
+            self.assertIn(f"ref=refs/tags/bazel-t0-{sha}", (work / "created-ref").read_text().splitlines())
+            self.assertIn(f"sha={sha}", (work / "created-ref").read_text().splitlines())
+            (work / "created-ref").unlink()
+            (work / "refs.json").write_text(json.dumps([{"ref": f"refs/tags/bazel-t0-{sha}"}]))
+            self.assertNotEqual(publish(**pr_env, TAG_SHA="d" * 40).returncode, 0)
+            self.assertFalse((work / "created-ref").exists())
+            metadata["workflow_run"]["head_sha"] = sha
+            (work / "metadata").write_text(json.dumps(metadata))
             result = publish()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((work / "sonic-vs-t0-amd64.zip").read_bytes(), data)
@@ -74,6 +126,35 @@ class VerificationWorkflowTest(unittest.TestCase):
             self.assertEqual(args[:5], ["release", "create", f"bazel-t0-{sha}", "sonic-vs-t0-amd64.zip", "producer.json"])
             for flag in ("--verify-tag", "--prerelease", "--latest=false"):
                 self.assertIn(flag, args)
+
+            # Exercise GitHub's size boundary using the same verified miniature archive.
+            # Use GNU split for the naming and byte ordering, with smaller fixture parts.
+            (work / "stat").write_text(textwrap.dedent("""\
+                #!/bin/sh
+                set -eu
+                test "$*" = "-c %s sonic-vs-t0-amd64.zip"
+                echo "$TEST_ZIP_BYTES"
+                """))
+            (work / "split").write_text(textwrap.dedent("""\
+                #!/bin/sh
+                set -eu
+                test "$(numfmt --from=iec "${1#--bytes=}")" = "$EXPECTED_PART_BYTES"
+                shift
+                exec /usr/bin/split --bytes=10 "$@"
+                """))
+            (work / "stat").chmod(0o755)
+            (work / "split").chmod(0o755)
+            for size in (import_vs_disk.RELEASE_ASSET_LIMIT - 1, import_vs_disk.RELEASE_ASSET_LIMIT):
+                result = publish(TEST_ZIP_BYTES=str(size), EXPECTED_PART_BYTES=str(import_vs_disk.RELEASE_PART_BYTES))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = (work / "published").read_text().splitlines()
+                assets = args[3:args.index("producer.json")]
+                if size < import_vs_disk.RELEASE_ASSET_LIMIT:
+                    self.assertEqual(assets, ["sonic-vs-t0-amd64.zip"])
+                else:
+                    names = [f"sonic-vs-t0-amd64.zip.part-{i:04d}" for i in range((len(data) + 9) // 10)]
+                    self.assertEqual(assets, names)
+                    self.assertEqual(b"".join((work / name).read_bytes() for name in assets), data)
 
     def test_native_vs_installer_requires_manual_dispatch(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/bazel-image-rules.yml").read_text())

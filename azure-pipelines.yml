@@ -35,12 +35,6 @@ resources:
     name: sonic-net/sonic-buildimage
     endpoint: sonic-net
     ref: master
-  # This pilot ref advances to the tested merge commit after GitHub publishes its disk.
-  - repository: publishedT0Disk
-    type: github
-    name: securely1g/sonic-buildimage
-    endpoint: sonic-net
-    ref: refs/heads/bazel-t0-31303-published
 
 parameters:
 - name: TIMEOUT_IN_MINUTES_PR_TEST
@@ -67,15 +61,10 @@ variables:
   # Draft pilot. Azure validates this upstream PR at its synthetic merge commit.
   ${{ if and(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/pull/31303/merge')) }}:
     value: securely1g/sonic-buildimage
-  ${{ elseif parameters.BAZEL_VS_T0 }}:
-    value: sonic-net/sonic-buildimage
+  ${{ elseif and(parameters.BAZEL_VS_T0, in(variables['Build.Repository.Name'], 'sonic-net/sonic-buildimage', 'securely1g/sonic-buildimage')) }}:
+    value: ${{ variables['Build.Repository.Name'] }}
   ${{ else }}:
     value: none
-- name: bazelVsT0DiskReady
-  ${{ if eq(variables.bazelVsT0Repository, 'securely1g/sonic-buildimage') }}:
-    value: $[ and(ne(resources.repositories.publishedT0Disk.version, ''), eq(resources.repositories.publishedT0Disk.version, variables['Build.SourceVersion'])) ]
-  ${{ else }}:
-    value: 'true'
 - name: BUILD_BRANCH
   ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
     value: $(System.PullRequest.TargetBranch)
@@ -194,109 +183,116 @@ stages:
           PLATFORM_ARCH: arm64
 
 - stage: Test
-  dependsOn: BuildVS
-  condition: and(succeeded(), and(ne(stageDependencies.BuildVS.outputs['vs.SetVar.SKIP_VSTEST'], 'YES'), in(dependencies.BuildVS.result, 'Succeeded', 'SucceededWithIssues')))
   variables:
   - group: SONiC-Elastictest
-  - name: inventory
-    value: veos_vtb
-  - name: testbed_file
-    value: vtestbed.csv
-  - name: PTF_MODIFIED
-    value: $[ coalesce(stageDependencies.BuildVS.vs.outputs['PublishAndSetPtfTag.PTF_MODIFIED'], stageDependencies.BuildVS.vs.outputs['script.PTF_MODIFIED'], stageDependencies.BuildVS.vs.outputs['script1.PTF_MODIFIED'], 'False') ]
-  - name: PTF_IMAGE_TAG
-    # Branch-aligned docker-ptf image tag used for PR test. PR builds only.
-    ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
-      value: 'latest'
-    ${{ else }}:
-      value: ''
+  - ${{ if eq(variables.bazelVsT0Repository, 'none') }}:
+    - name: inventory
+      value: veos_vtb
+    - name: testbed_file
+      value: vtestbed.csv
+    - name: PTF_MODIFIED
+      value: $[ coalesce(stageDependencies.BuildVS.vs.outputs['PublishAndSetPtfTag.PTF_MODIFIED'], stageDependencies.BuildVS.vs.outputs['script.PTF_MODIFIED'], stageDependencies.BuildVS.vs.outputs['script1.PTF_MODIFIED'], 'False') ]
+    - name: PTF_IMAGE_TAG
+      # Branch-aligned docker-ptf image tag used for PR test. PR builds only.
+      ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+        value: 'latest'
+      ${{ else }}:
+        value: ''
+  ${{ if ne(variables.bazelVsT0Repository, 'none') }}:
+    dependsOn: ImportBazelVS
+    condition: and(succeeded(), eq(dependencies.ImportBazelVS.result, 'Succeeded'))
+    jobs:
+    - template: .azure-pipelines/bazel-vs-t0-test-jobs.yml
+  ${{ else }}:
+    dependsOn: BuildVS
+    condition: and(succeeded(), and(ne(stageDependencies.BuildVS.outputs['vs.SetVar.SKIP_VSTEST'], 'YES'), in(dependencies.BuildVS.result, 'Succeeded', 'SucceededWithIssues')))
 
-# For every test job:
-# continueOnError: false means it's a required test job and will block merge if it fails
-# continueOnError: true means it's an optional test job and will not block merge even though it fails(unless a required test job depends on its result)
+  # For every test job:
+  # continueOnError: false means it's a required test job and will block merge if it fails
+  # continueOnError: true means it's an optional test job and will not block merge even though it fails(unless a required test job depends on its result)
 
-  jobs:
-  - job: debug_variables
-    pool: sonic-ubuntu-1c
-    displayName: "Debug PTF_MODIFIED Variable"
-    steps:
-    - script: |
-        echo "PTF_MODIFIED variable value: $(PTF_MODIFIED)"
-        echo "Debug: Checking if PTF_MODIFIED is being passed correctly from BuildVS stage"
-        if [ "$(PTF_MODIFIED)" = "True" ]; then
-          echo "SUCCESS: PTF_MODIFIED is True"
-        elif [ "$(PTF_MODIFIED)" = "False" ]; then
-          echo "INFO: PTF_MODIFIED is False"
-        else
-          echo "ERROR: PTF_MODIFIED has unexpected value: $(PTF_MODIFIED)"
-        fi
+    jobs:
+    - job: debug_variables
+      pool: sonic-ubuntu-1c
       displayName: "Debug PTF_MODIFIED Variable"
+      steps:
+      - script: |
+          echo "PTF_MODIFIED variable value: $(PTF_MODIFIED)"
+          echo "Debug: Checking if PTF_MODIFIED is being passed correctly from BuildVS stage"
+          if [ "$(PTF_MODIFIED)" = "True" ]; then
+            echo "SUCCESS: PTF_MODIFIED is True"
+          elif [ "$(PTF_MODIFIED)" = "False" ]; then
+            echo "INFO: PTF_MODIFIED is False"
+          else
+            echo "ERROR: PTF_MODIFIED has unexpected value: $(PTF_MODIFIED)"
+          fi
+        displayName: "Debug PTF_MODIFIED Variable"
 
-  - job:
-    pool: sonictest
-    displayName: "vstest"
-    condition: false # agent pool don't work. disable this job to unblock PRs.
-    timeoutInMinutes: 60
-    steps:
-    - template: .azure-pipelines/cleanup.yml
-    - checkout: self
-      clean: true
-      submodules: recursive
-      displayName: 'Checkout code'
+    - job:
+      pool: sonictest
+      displayName: "vstest"
+      condition: false # agent pool don't work. disable this job to unblock PRs.
+      timeoutInMinutes: 60
+      steps:
+      - template: .azure-pipelines/cleanup.yml
+      - checkout: self
+        clean: true
+        submodules: recursive
+        displayName: 'Checkout code'
 
-    - script: |
-        sudo rm -rf ../target
-        sudo rm -rf ../*.deb
-      displayName: "Cleanup"
+      - script: |
+          sudo rm -rf ../target
+          sudo rm -rf ../*.deb
+        displayName: "Cleanup"
 
-    - task: DownloadPipelineArtifact@2
-      inputs:
-        artifact: sonic-buildimage.vs
-      displayName: "Download sonic-buildimage.vs artifact"
+      - task: DownloadPipelineArtifact@2
+        inputs:
+          artifact: sonic-buildimage.vs
+        displayName: "Download sonic-buildimage.vs artifact"
 
-    - script: |
-        sudo src/sonic-swss-common/.azure-pipelines/build_and_install_module.sh
-      displayName: "Install kernel modules"
+      - script: |
+          sudo src/sonic-swss-common/.azure-pipelines/build_and_install_module.sh
+        displayName: "Install kernel modules"
 
-    - script: |
-        sudo apt-get update
-        sudo apt-get install -y make libtool m4 autoconf dh-exec debhelper cmake pkg-config \
-                         libhiredis-dev libnl-3-dev libnl-genl-3-dev libnl-route-3-dev libnl-nf-3-dev swig \
-                         libpython2.7-dev libboost-dev libboost-serialization-dev uuid-dev libzmq5 libzmq3-dev  python3-pip \
-                         cmake libgtest-dev libgmock-dev libyang-dev nlohmann-json3-dev
-        sudo pip3 install pytest
-        cd src/sonic-swss-common
-        ./autogen.sh
-        dpkg-buildpackage -rfakeroot -us -uc -b -j$(nproc)
-        sudo dpkg -i --force-confask,confnew ../libswsscommon_*.deb
-        sudo dpkg -i ../python3-swsscommon_*.deb
-      displayName: "Compile sonic swss common"
+      - script: |
+          sudo apt-get update
+          sudo apt-get install -y make libtool m4 autoconf dh-exec debhelper cmake pkg-config \
+                           libhiredis-dev libnl-3-dev libnl-genl-3-dev libnl-route-3-dev libnl-nf-3-dev swig \
+                           libpython2.7-dev libboost-dev libboost-serialization-dev uuid-dev libzmq5 libzmq3-dev  python3-pip \
+                           cmake libgtest-dev libgmock-dev libyang-dev nlohmann-json3-dev
+          sudo pip3 install pytest
+          cd src/sonic-swss-common
+          ./autogen.sh
+          dpkg-buildpackage -rfakeroot -us -uc -b -j$(nproc)
+          sudo dpkg -i --force-confask,confnew ../libswsscommon_*.deb
+          sudo dpkg -i ../python3-swsscommon_*.deb
+        displayName: "Compile sonic swss common"
 
-    - script: |
-        sudo docker load -i ../target/docker-sonic-vs.gz
-        docker tag docker-sonic-vs:latest docker-sonic-vs:$(Build.BuildNumber)
-        username=$(id -un)
+      - script: |
+          sudo docker load -i ../target/docker-sonic-vs.gz
+          docker tag docker-sonic-vs:latest docker-sonic-vs:$(Build.BuildNumber)
+          username=$(id -un)
 
-        trap "docker ps; docker images; ip netns list; \
-              docker rmi docker-sonic-vs:$(Build.BuildNumber); \
-              ip netns list | grep -E [-]srv[0-9]+ | awk '{print $1}' | xargs -I {} sudo ip netns delete {}; \
-              sudo chown -R ${username}.${username} .; \
-              sudo chown -R ${username}.${username} $(System.DefaultWorkingDirectory)" EXIT
-        pushd platform/vs/tests
-        sudo py.test -v --junitxml=tr.xml --imgname=docker-sonic-vs:$(Build.BuildNumber)
-      displayName: "Run vs tests"
+          trap "docker ps; docker images; ip netns list; \
+                docker rmi docker-sonic-vs:$(Build.BuildNumber); \
+                ip netns list | grep -E [-]srv[0-9]+ | awk '{print $1}' | xargs -I {} sudo ip netns delete {}; \
+                sudo chown -R ${username}.${username} .; \
+                sudo chown -R ${username}.${username} $(System.DefaultWorkingDirectory)" EXIT
+          pushd platform/vs/tests
+          sudo py.test -v --junitxml=tr.xml --imgname=docker-sonic-vs:$(Build.BuildNumber)
+        displayName: "Run vs tests"
 
-    - task: PublishTestResults@2
-      inputs:
-        testResultsFiles: '**/tr.xml'
-        testRunTitle: vstest
+      - task: PublishTestResults@2
+        inputs:
+          testResultsFiles: '**/tr.xml'
+          testRunTitle: vstest
 
-  # KVM based PR test jobs
-  - template: .azure-pipelines/pr_test_template.yml@sonic-mgmt
-    parameters:
-      CHECKOUT_SONIC_MGMT: ${{ parameters.CHECKOUT_SONIC_MGMT }}
-      PTF_MODIFIED: $(PTF_MODIFIED)
-      PTF_IMAGE_TAG: $(PTF_IMAGE_TAG)
+    # KVM based PR test jobs
+    - template: .azure-pipelines/pr_test_template.yml@sonic-mgmt
+      parameters:
+        CHECKOUT_SONIC_MGMT: ${{ parameters.CHECKOUT_SONIC_MGMT }}
+        PTF_MODIFIED: $(PTF_MODIFIED)
+        PTF_IMAGE_TAG: $(PTF_IMAGE_TAG)
 
 # Unified SBOM-based vulnerability scan — informational, runs after
 # both build stages so every CycloneDX SBOM produced is in scope.

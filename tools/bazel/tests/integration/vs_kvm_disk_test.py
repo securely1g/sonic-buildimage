@@ -1,6 +1,8 @@
 """Check the inputs to ONIE and the serial status gate for Azure VS disks."""
 
 import io
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +19,87 @@ from tools.bazel.image.vs import build_kvm
 
 
 class KvmDiskTest(unittest.TestCase):
+    def qemu_fixture(self, root, response=None, error=None):
+        """Supply the QEMU process boundary without depending on the host's KVM."""
+        qemu = root / "qemu"
+        qemu.write_text("#!" + sys.executable + "\n" +
+                        "import json, pathlib, sys\n" +
+                        f"root = pathlib.Path({str(root)!r})\n" +
+                        "(root / 'qemu-arguments.json').write_text(json.dumps(sys.argv[1:]))\n" +
+                        (f"print({error!r}, file=sys.stderr)\nsys.exit(1)\n" if error else
+                         "(root / 'qmp-requests.json').write_text(json.dumps(\n"
+                         "    [json.loads(line) for line in sys.stdin if line.strip()]))\n" +
+                         f"print({response!r})\n"))
+        qemu.chmod(0o755)
+        return qemu
+
+    def test_probe_uses_the_accelerator_qemu_actually_selected(self):
+        """A runner may have KVM compiled into QEMU but inaccessible to the action."""
+        for present, enabled, accelerator in [(True, True, "kvm"), (True, False, "tcg"), (False, False, "tcg")]:
+            with self.subTest(present=present, enabled=enabled), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                reply = {"return": {"enabled": enabled, "present": present}, "id": "kvm"}
+                qemu = self.qemu_fixture(root, response=json.dumps(reply))
+                args = SimpleNamespace(qemu=qemu, qemu_data=root, guest_memory_mib=6144)
+                self.assertEqual(build_kvm.probe_kvm(args), accelerator)
+                command = json.loads((root / "qemu-arguments.json").read_text())
+                self.assertEqual(command[command.index("-machine") + 1], "q35,smm=on,accel=kvm:tcg")
+                self.assertIn("-S", command)
+                requests = json.loads((root / "qmp-requests.json").read_text())
+                self.assertEqual([request["execute"] for request in requests],
+                                 ["qmp_capabilities", "query-kvm", "quit"])
+                self.assertEqual(requests[1]["id"], "kvm")
+
+    def test_probe_rejects_invalid_qmp_evidence(self):
+        """Only an explicit boolean state from query-kvm can select emulation."""
+        for reply in [
+            {"return": {"enabled": True, "present": False}, "id": "kvm"},
+            {"return": {"enabled": "false", "present": True}, "id": "kvm"},
+            {"return": {"enabled": False}, "id": "kvm"},
+            {"error": {"class": "CommandNotFound"}, "id": "kvm"},
+            {"return": {"enabled": False, "present": True}, "id": "other"},
+            "invalid JSON",
+        ]:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                response = json.dumps(reply) if isinstance(reply, dict) else reply
+                args = SimpleNamespace(qemu=self.qemu_fixture(root, response=response), qemu_data=root)
+                with self.assertRaisesRegex(RuntimeError, "QMP"):
+                    build_kvm.probe_kvm(args)
+
+    def test_disk_entrypoint_stops_on_a_broken_qemu_probe(self):
+        """A broken QEMU process or protocol stops the disk CLI before image creation."""
+        for error in ("QEMU could not load BIOS", None):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                qemu = self.qemu_fixture(root, response="invalid QMP response", error=error)
+                forbidden = root / "image-tool"
+                forbidden.write_text("#!" + sys.executable + "\nfrom pathlib import Path\n" +
+                                     f"Path({str(root / 'image-tool-called')!r}).touch()\n")
+                forbidden.chmod(0o755)
+                config = root / "config"
+                config.write_text("DEFAULT_USERNAME=admin\nDEFAULT_PASSWORD=test-password\n")
+                image_config = root / "image-config"
+                image_config.write_text("KVM_IMAGE_DISK_SIZE=1\n")
+                media = root / "installer.ext2"
+                media.write_bytes(b"existing installer media")
+                output = root / "sonic-vs.img.gz"
+                command = [sys.executable, "-B", str(Path(build_kvm.__file__).resolve()), "disk",
+                           "--probe-kvm", "--qemu", str(qemu), "--qemu-img", str(forbidden),
+                           "--qemu-data", str(root), "--installer-media", str(media),
+                           "--recovery", str(root / "onie.iso"), "--config", str(config),
+                           "--image-config", str(image_config), "--pigz", str(forbidden),
+                           "--output", str(output), "--guest-memory-mib", "6144",
+                           "--platform", "x86_64-kvm_x86_64-r0", "--asics", "1"]
+                env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+                result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=10)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(error or "QMP", result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse((root / "image-tool-called").exists())
+                invoked = json.loads((root / "qemu-arguments.json").read_text())
+                self.assertEqual(invoked[invoked.index("-machine") + 1], "q35,smm=on,accel=kvm:tcg")
+
     def test_onie_installer_disk(self):
         """The guest finds the exact configured executable at /onie-installer.bin."""
         with tempfile.TemporaryDirectory() as directory:
@@ -36,12 +119,65 @@ class KvmDiskTest(unittest.TestCase):
                                installer_media=Path("installer.ext2"), recovery=Path("onie.iso"))
         with mock.patch.object(build_kvm.pexpect, "spawn") as spawn:
             spawn.return_value.isalive.return_value = False
-            for installing in (True, False):
-                with self.subTest(installing=installing):
-                    with build_kvm.guest(args, Path("sonic.qcow2"), None, installing):
-                        command = spawn.call_args.args[1]
-                        self.assertEqual(command[command.index("-m") + 1], str(args.guest_memory_mib))
-                        self.assertIn("+ssse3", command[command.index("-cpu") + 1].split(","))
+            for accelerator in ("kvm", "tcg", None):
+                for installing in (True, False):
+                    with self.subTest(accelerator=accelerator, installing=installing):
+                        options = {"accelerator": accelerator} if accelerator else {}
+                        with build_kvm.guest(args, Path("sonic.qcow2"), None, installing, **options):
+                            command = spawn.call_args.args[1]
+                            self.assertEqual(command[command.index("-m") + 1], str(args.guest_memory_mib))
+                            self.assertIn("+ssse3", command[command.index("-cpu") + 1].split(","))
+                            expected = "q35,smm=on,accel=" + (accelerator or "kvm:tcg")
+                            self.assertEqual(command[command.index("-machine") + 1], expected)
+
+    def test_ci_probes_once_and_uses_the_same_backend_for_both_boots(self):
+        """ONIE and installed SONiC use the reported mode and require the FRR receipt in either case."""
+        for accelerator in ("kvm", "tcg"):
+            with self.subTest(accelerator=accelerator), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config = root / "config"
+                config.write_text("DEFAULT_USERNAME=admin\nDEFAULT_PASSWORD=test\nKVM_IMAGE_DISK_SIZE=1\n")
+                media = root / "installer.ext2"
+                media.touch()
+                args = SimpleNamespace(probe_kvm=True, config=config, image_config=config, installer_media=media,
+                                       output=root / "sonic.img.gz", qemu_img="qemu-img", pigz="pigz", uefi_vars=None,
+                                       asics=1, platform="x86_64-kvm_x86_64-r0")
+                with mock.patch.object(build_kvm, "probe_kvm", return_value=accelerator) as probe, \
+                        mock.patch.object(build_kvm.subprocess, "run"), mock.patch.object(build_kvm, "guest") as guest, \
+                        mock.patch.object(build_kvm, "install_from_onie"), mock.patch.object(build_kvm, "check_boot"), \
+                        mock.patch.object(build_kvm, "require_command"), \
+                        mock.patch.object(build_kvm, "verify_routing_image") as verify_frr:
+                    build_kvm.build_disk(args)
+                probe.assert_called_once_with(args)
+                boots = [(call.kwargs["installing"], call.kwargs["accelerator"]) for call in guest.call_args_list]
+                self.assertEqual(boots, [(True, accelerator), (False, accelerator)])
+                verify_frr.assert_called_once_with(guest.return_value.__enter__.return_value, require_bundle=True)
+
+    def test_non_ci_cli_keeps_acceleration_optional(self):
+        """Existing callers do not need to opt into the CI-only KVM contract."""
+        command = ["build_kvm", "disk", "--guest-memory-mib", "6144",
+                   "--platform", "x86_64-kvm_x86_64-r0", "--asics", "1"]
+        for option in ("qemu", "qemu-img", "qemu-data", "installer-media", "recovery",
+                       "config", "image-config", "pigz", "output"):
+            command.extend(["--" + option, option])
+        with mock.patch.object(sys, "argv", command), mock.patch.object(build_kvm, "build_disk") as build:
+            build_kvm.main()
+        self.assertFalse(build.call_args.args[0].probe_kvm)
+
+    def test_onie_install_still_requires_success_without_force(self):
+        console = mock.Mock()
+        console.expect.return_value = 0
+        with mock.patch.object(build_kvm, "require_command"):
+            build_kvm.install_onie_media(console)
+        command = console.sendline.call_args.args[0]
+        self.assertTrue(command.startswith("onie-nos-install file:///mnt/onie-media/onie-installer.bin;"))
+        self.assertNotIn(" -f", command)
+        patterns = console.expect.call_args.args[0]
+        self.assertIn("NOS install successful", patterns[0])
+        console.expect.return_value = 1
+        with mock.patch.object(build_kvm, "require_command"), \
+                self.assertRaisesRegex(RuntimeError, "successful SONiC install"):
+            build_kvm.install_onie_media(console)
 
     def test_boot_log_stops_before_credentials(self):
         """Record early guest failures while withholding the entire login exchange."""
@@ -69,6 +205,65 @@ class KvmDiskTest(unittest.TestCase):
         console.expect.side_effect = console_output
         with self.assertRaisesRegex(RuntimeError, "status 17"):
             build_kvm.require_command(console, "false")
+
+    def test_waits_for_slow_first_boot_import(self):
+        """A cold bundle can take over ten minutes before Docker publishes its tags."""
+        console = mock.Mock()
+        with mock.patch.object(build_kvm, "checked_command", side_effect=[0, 75, 75, 0, 0]) as check, \
+                mock.patch.object(build_kvm.time, "monotonic", side_effect=[0, 400, 900]), \
+                mock.patch.object(build_kvm.time, "sleep"):
+            build_kvm.verify_routing_image(console)
+        self.assertEqual([call.args[1] for call in check.call_args_list],
+                         [build_kvm.BOOT_BUNDLE, *[build_kvm.DOCKER_START_STATE] * 3,
+                          build_kvm.VERIFIED_ROUTING_IMAGE])
+
+    def test_failed_import_or_wrong_image_blocks_publication(self):
+        """A failed service or an incorrect receipt/image emits diagnostics immediately."""
+        for statuses in ([0, 1], [0, 0, 1]):
+            with self.subTest(statuses=statuses):
+                with mock.patch.object(build_kvm, "checked_command", side_effect=[*statuses, 0, 0, 0, 0]) as check, \
+                        mock.patch.object(build_kvm.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError, "FRR image"):
+                        build_kvm.verify_routing_image(mock.Mock())
+                sleep.assert_not_called()
+                diagnostics = [call.args[1] for call in check.call_args_list[len(statuses):]]
+                self.assertTrue(any("journalctl" in cmd for cmd in diagnostics))
+                self.assertTrue(any(build_kvm.RECEIPT in cmd for cmd in diagnostics))
+
+    def test_preloaded_store_checks_frr_without_a_bundle(self):
+        """A preloaded image can pass without the optional loader, receipt or inventory."""
+        console = mock.Mock()
+        with mock.patch.object(build_kvm, "checked_command", side_effect=[1, 0]) as check:
+            build_kvm.verify_routing_image(console)
+        self.assertEqual(check.call_args_list, [mock.call(console, build_kvm.BOOT_BUNDLE),
+                                               mock.call(console, build_kvm.ROUTING_IMAGE)])
+
+    def test_t0_cannot_pass_with_a_tag_and_no_bundle_receipt(self):
+        """The runner requires inventory and receipt even if a local FRR tag exists."""
+        def statuses(console, command):
+            return int(command in {build_kvm.BOOT_BUNDLE, build_kvm.VERIFIED_ROUTING_IMAGE})
+
+        with mock.patch.object(build_kvm, "checked_command", side_effect=statuses) as check:
+            with self.assertRaisesRegex(RuntimeError, "FRR image"):
+                build_kvm.verify_routing_image(mock.Mock(), require_bundle=True)
+        commands = [c.args[1] for c in check.call_args_list]
+        self.assertIn(build_kvm.VERIFIED_ROUTING_IMAGE, commands)
+        self.assertNotIn(build_kvm.ROUTING_IMAGE, commands)
+
+    def test_verification_times_boot_to_login_and_then_checks_the_required_receipt(self):
+        """The T0 boot records login and Docker durations and requests the full bundle check."""
+        args = SimpleNamespace(qemu_img="qemu-img", uefi_vars=None, probe_kvm=True, asics=1, platform="vs")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(build_kvm.subprocess, "run"), \
+                mock.patch.object(build_kvm, "guest") as guest, mock.patch.object(build_kvm, "check_boot") as login, \
+                mock.patch.object(build_kvm, "require_command"), mock.patch.object(build_kvm, "verify_routing_image") as image, \
+                mock.patch.object(build_kvm.time, "monotonic", side_effect=[0, 25, 30, 72]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+            scratch = Path(directory)
+            build_kvm.verify_disk(args, scratch / "sonic.qcow2", scratch, "user", "password")
+        self.assertEqual(login.call_args.kwargs["commands"], ())
+        image.assert_called_once_with(guest.return_value.__enter__.return_value, require_bundle=True)
+        self.assertIn("boot to guest login took 25.0s", log.getvalue())
+        self.assertIn("Docker readiness and FRR verification took 42.0s", log.getvalue())
 
     def test_install_scratch_scales_with_selected_media(self):
         """Debug and Kubernetes installers get private sparse staging and swap of the same capacity."""

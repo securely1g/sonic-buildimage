@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import re
 import shutil
@@ -21,9 +22,23 @@ MIB = 1024 * 1024
 # The published VM has no testbed interfaces or neighbors yet. Validate the
 # routing image selected by its package database (including debug builds).
 # The downstream KVM jobs provision T0/T1 before exercising routing.
-ROUTING_IMAGE = (
-    """docker image inspect "$(jq -er '.["fpm-frr"] | select(.installed) | .repository' """
-    """/var/lib/sonic-package-manager/packages.json):latest" >/dev/null"""
+ROUTING_REPO = """jq -er '.["fpm-frr"] | select(.installed) | .repository' /var/lib/sonic-package-manager/packages.json"""
+ROUTING_IMAGE = f'repo=$({ROUTING_REPO}) && docker image inspect -- "$repo:latest" >/dev/null'
+INVENTORY = "/usr/share/sonic/docker-image-inventory.json"
+RECEIPT = "/var/lib/docker/.sonic-images-loaded"
+BOOT_BUNDLE = f"test -e {INVENTORY} || test -x /usr/lib/docker/sonic-load-images"
+DOCKER_START_STATE = (
+    'case "$(systemctl show docker.service -p ActiveState --value)" in '
+    "active) true ;; activating|inactive) (exit 75) ;; *) false ;; esac"
+)
+VERIFIED_ROUTING_IMAGE = (
+    f'checksum=$(sha256sum {INVENTORY}) && receipt=$(sudo -n cat {RECEIPT}) && '
+    'test "${checksum%% *}" = "$receipt" && '
+    f'repo=$({ROUTING_REPO}) && '
+    f"""expected=$(jq -er --arg tag "$repo:latest" '.[$tag]' {INVENTORY}) && """
+    """actual=$(docker image inspect --format '{{.Id}}' -- "$repo:latest") && """
+    'test "$actual" = "$expected" && '
+    'printf "Verified Docker inventory %s and %s:latest %s\\n" "$receipt" "$repo" "$actual"'
 )
 
 
@@ -81,11 +96,47 @@ def onie_scratch_disks(directory, media):
     return disks
 
 
+def probe_kvm(args):
+    """Ask the action's pinned QEMU which accelerator runs the VS machine."""
+    requests = "\n".join(json.dumps(request) for request in (
+        {"execute": "qmp_capabilities"},
+        {"execute": "query-kvm", "id": "kvm"},
+        {"execute": "quit"},
+    )) + "\n"
+    try:
+        result = subprocess.run([
+            args.qemu, "-L", args.qemu_data,
+            "-machine", "q35,smm=on,accel=kvm:tcg", "-cpu", "qemu64,+ssse3",
+            "-m", "128", "-nodefaults", "-display", "none", "-S", "-qmp", "stdio",
+        ], input=requests, capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        raise RuntimeError(f"QEMU accelerator probe failed: {detail}") from None
+    try:
+        replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        for reply in replies:
+            if "error" in reply:
+                raise ValueError(f"QMP command failed: {reply['error']}")
+        state, = [reply["return"] for reply in replies if reply.get("id") == "kvm"]
+        enabled, present = state["enabled"], state["present"]
+        if type(enabled) is not bool or type(present) is not bool or (enabled and not present):
+            raise ValueError(f"inconsistent KVM state: {state}")
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError(f"Invalid QMP query-kvm response: {error}") from None
+    accelerator = "kvm" if enabled else "tcg"
+    print(f"VS disk: QMP query-kvm reported present={present}, enabled={enabled}; selected {accelerator}", flush=True)
+    if not enabled and result.stderr.strip():
+        print(result.stderr.strip(), file=sys.stderr, flush=True)
+    return accelerator
+
+
 @contextmanager
-def guest(args, disk, nvram, installing, scratch_disks=()):
+def guest(args, disk, nvram, installing, scratch_disks=(), *, accelerator="kvm:tcg"):
+    stage = "ONIE installation" if installing else "installed SONiC guest"
+    print(f"VS disk: starting {stage} with QEMU accel={accelerator}", flush=True)
     command = [
         "-L", str(args.qemu_data),
-        "-machine", "q35,smm=on,accel=kvm:tcg", "-m", str(args.guest_memory_mib),
+        "-machine", "q35,smm=on,accel=" + accelerator, "-m", str(args.guest_memory_mib),
         # The AMD64 SymCrypt runtime uses SSSE3, including during first-boot
         # SSH key generation. QEMU's default qemu64 CPU omits this feature.
         "-cpu", "qemu64,+ssse3",
@@ -133,16 +184,38 @@ def checked_command(console, command):
 
 
 def require_command(console, command):
-    # Docker starts after the first-boot console becomes available.
-    wait = 600 if command == ROUTING_IMAGE else 0
-    deadline = time.monotonic() + wait
+    status = checked_command(console, command)
+    if status:
+        raise RuntimeError(f"VM command failed with status {status}: {command}")
+
+
+def verify_routing_image(console, *, require_bundle=False):
+    """Wait for the installed Docker store, then check its configured FRR image."""
+    # The T0 runner installs a Make image configured with DOCKER_LOAD_ON_BOOT=y.
+    # Missing inventory on that lane must fail the receipt/identity check.
+    bundle = require_bundle or checked_command(console, BOOT_BUNDLE) == 0
+    # A cold boot bundle took over 14 minutes to import under QEMU TCG.
+    # The daemon accepts requests during ExecStartPost, before tags are ready.
+    deadline = time.monotonic() + (3600 if bundle else 600)
+    probe = DOCKER_START_STATE if bundle else ROUTING_IMAGE
     while True:
-        status = checked_command(console, command)
+        status = checked_command(console, probe)
         if status == 0:
-            return
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"VM command failed with status {status}: {command}")
-        time.sleep(5)
+            if not bundle or checked_command(console, VERIFIED_ROUTING_IMAGE) == 0:
+                return
+            break
+        if (bundle and status != 75) or time.monotonic() >= deadline:
+            break
+        time.sleep(15)
+
+    for diagnostic in (
+        "systemctl show docker.service -p ActiveState -p SubState -p Result",
+        "sudo -n journalctl -b -u docker.service -n 25 --no-pager",
+        f"sudo -n ls -lh /var/lib/docker/sonic-images.tar.gz {RECEIPT}",
+        "df -h /var/lib/docker",
+    ):
+        checked_command(console, diagnostic)
+    raise RuntimeError("VS guest failed to load or verify the installed FRR image")
 
 
 def install_onie_media(console):
@@ -167,7 +240,11 @@ def install_onie_media(console):
         raise RuntimeError("ONIE returned before reporting a successful SONiC install")
 
 
-def verify_disk(args, disk, scratch, username, password):
+def report_duration(stage, started):
+    print(f"VS disk: {stage} took {time.monotonic() - started:.1f}s", flush=True)
+
+
+def verify_disk(args, disk, scratch, username, password, *, accelerator="kvm:tcg"):
     """Boot writable scratch copies; first boot must not mutate the published disk or NVRAM."""
     overlay = scratch / "check.qcow2"
     subprocess.run([args.qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2",
@@ -176,15 +253,20 @@ def verify_disk(args, disk, scratch, username, password):
     if args.uefi_vars:
         nvram = scratch / "check-vars.fd"
         shutil.copyfile(args.uefi_vars, nvram)
-    with guest(args, overlay, nvram, installing=False) as console:
+    boot_start = time.monotonic()
+    with guest(args, overlay, nvram, installing=False, accelerator=accelerator) as console:
         # check_boot pauses serial logging while sending credentials. Keep the
         # authentication buffer out of errors while preserving kernel boot logs.
         try:
-            check_boot(console, username, password, run_command=require_command,
-                       commands=("uptime", "mountpoint -q /host",
-                                 "test -s /etc/sonic/sonic_version.yml",
-                                 "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id",
-                                 'test -d "/lib/modules/$(uname -r)"', ROUTING_IMAGE, "sync"))
+            check_boot(console, username, password, run_command=require_command, commands=())
+            report_duration("SONiC boot to guest login", boot_start)
+            for command in ("uptime", "mountpoint -q /host", "test -s /etc/sonic/sonic_version.yml",
+                            "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id", 'test -d "/lib/modules/$(uname -r)"'):
+                require_command(console, command)
+            docker_start = time.monotonic()
+            verify_routing_image(console, require_bundle=args.probe_kvm)
+            report_duration("Docker readiness and FRR verification", docker_start)
+            require_command(console, "sync")
         except (pexpect.TIMEOUT, pexpect.EOF):
             raise RuntimeError("VS guest did not complete its login and CLI checks") from None
         require_command(console, f"grep -Fxq onie_platform={args.platform} /host/machine.conf")
@@ -193,6 +275,7 @@ def verify_disk(args, disk, scratch, username, password):
 
 
 def build_disk(args):
+    accelerator = probe_kvm(args) if args.probe_kvm else "kvm:tcg"
     username = setting(args.config, "DEFAULT_USERNAME")
     password = setting(args.config, "DEFAULT_PASSWORD")
     disk_gib = int(setting(args.image_config, "KVM_IMAGE_DISK_SIZE"))
@@ -202,12 +285,16 @@ def build_disk(args):
         if args.uefi_vars:
             shutil.copyfile(args.qemu_data / "edk2-i386-vars.fd", args.uefi_vars)
         staging = onie_scratch_disks(Path(scratch), args.installer_media)
-        with guest(args, disk, args.uefi_vars, installing=True, scratch_disks=staging) as console:
+        install_start = time.monotonic()
+        with guest(args, disk, args.uefi_vars, installing=True, scratch_disks=staging, accelerator=accelerator) as console:
             install_from_onie(console, install_in_rescue=install_onie_media)
-        verify_disk(args, disk, Path(scratch), username, password)
+        report_duration("ONIE boot and installation", install_start)
+        verify_disk(args, disk, Path(scratch), username, password, accelerator=accelerator)
         subprocess.run([args.qemu_img, "check", "-f", "qcow2", disk], check=True)
+        compression_start = time.monotonic()
         with args.output.open("wb") as compressed:
             subprocess.run([args.pigz, "-n", "-c", disk], stdout=compressed, check=True)
+        report_duration("QCOW2 compression", compression_start)
 
 
 def main():
@@ -223,6 +310,8 @@ def main():
     disk.add_argument("--platform", required=True)
     disk.add_argument("--asics", required=True, type=int, choices=(1, 4, 6))
     disk.add_argument("--uefi-vars", type=Path)
+    disk.add_argument("--probe-kvm", action="store_true",
+                      help="Choose KVM or TCG once for both T0 boots and verify the Make installer's Docker bundle")
     args = parser.parse_args()
     if args.stage == "media":
         prepare_media(args)

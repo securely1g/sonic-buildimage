@@ -1,0 +1,32 @@
+# Azure PR definition for securely1g/sonic-buildimage's upstream3 → upstream2 pilot.
+trigger: none
+pr:
+  autoCancel: true
+  drafts: true
+  branches:
+    include:
+    - upstream2
+
+resources:
+  repositories:
+  - repository: sonic-mgmt
+    type: github
+    endpoint: sonic-net
+    name: sonic-net/sonic-mgmt
+    ref: master
+
+variables:
+  # Azure PR branch filters select the target. Limit the importer to the pilot source as well.
+  bazelVsT0Repository: $[ iif(and(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.IsFork'], 'False'), in(variables['System.PullRequest.SourceBranch'], 'upstream3', 'refs/heads/upstream3')), 'securely1g/sonic-buildimage', 'none') ]
+
+stages:
+- template: bazel-vs-t0.yml
+  parameters:
+    producerRepository: securely1g/sonic-buildimage
+- stage: Test
+  dependsOn: ImportBazelVS
+  condition: and(succeeded(), eq(dependencies.ImportBazelVS.result, 'Succeeded'))
+  variables:
+  - group: SONiC-Elastictest
+  jobs:
+  - template: bazel-vs-t0-test-jobs.yml

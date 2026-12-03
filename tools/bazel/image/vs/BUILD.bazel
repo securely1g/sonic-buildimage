@@ -123,13 +123,15 @@ filegroup(name = "disk_scan_inputs", srcs = [":docker_store"], output_group = "s
 # All VM topologies install identical OS bytes. The recovery ISO identifies
 # the platform to the installer and populates the persistent ONIE partition.
 label_flag(name = "kvm_login_config", build_setting_default = "//rules:config")
+label_flag(name = "kvm_installer", build_setting_default = ":sonic-vs.bin")
+bool_flag(name = "kvm_probe_acceleration", build_setting_default = False)
 config_setting(name = "amd64_guest", constraint_values = ["@platforms//cpu:x86_64"])
 py_binary(
     name = "build_kvm",
     srcs = ["build_kvm.py"],
     deps = ["//:vs_install_console", "@vs_runtime_pip//pexpect"],
 )
-vs_installer_media(name = "installer_media", installer = ":sonic-vs.bin")
+vs_installer_media(name = "installer_media", installer = ":kvm_installer")
 [
     vs_kvm_disk(
         name = filename,
@@ -160,8 +162,8 @@ py_test(
     main = "product_test.py",
     size = "large",
     timeout = "long",
-    data = [":container_host_files", "@sonic_swss//swssconfig:sample/netbouncer.json"] + ["//files/image_config:hft/hft.env", "//files/scripts:hft.sh", ":sonic-vs.bin", ":squashfs", ":docker_store", "//tools/bazel/image/kernel:metadata", "//tools/bazel/image/vs/metadata:containers.json", ":build_identity", ":expected_host_packages.json", "//src/sonic-fips:host-packages.json", "//tools/bazel/image/vs/metadata:image_version", "@sonic_build_infra//tools/build_tools:unsquashfs", "//tools/bazel/image/vs/host:localedef"],
-    args = ["--container-host-files", "$(rootpaths :container_host_files)", "--asic-config=$(rootpath @sonic_swss//swssconfig:sample/netbouncer.json)"] + ["--hft-settings=$(rootpath //files/image_config:hft/hft.env)", "--hft-service-script=$(rootpath //files/scripts:hft.sh)", "--image=$(rootpath :sonic-vs.bin)", "--squashfs=$(rootpath :squashfs)", "--docker=$(rootpath :docker_store)", "--kernel=$(rootpath //tools/bazel/image/kernel:metadata)", "--containers=$(rootpath //tools/bazel/image/vs/metadata:containers.json)", "--identity=$(rootpath :build_identity)", "--expected-host=$(rootpath :expected_host_packages.json)", "--fips=$(rootpath //src/sonic-fips:host-packages.json)", "--version=$(rootpath //tools/bazel/image/vs/metadata:image_version)", "--unsquashfs=$(rootpath @sonic_build_infra//tools/build_tools:unsquashfs)", "--localedef=$(rootpath //tools/bazel/image/vs/host:localedef)"] + select({":debug": ["--variant=debug"], "//conditions:default": ["--variant=runtime"]}) + select({":fips_enabled": ["--enable-fips"], "//conditions:default": []}) + select({":dhcp_server": ["--include-dhcp-server"], "//conditions:default": []}) + select({":kubernetes_master": ["--kubernetes-master"], "//conditions:default": []}) + _IMAGE_REFERENCE_ARGS,
+    data = [":container_host_files", "//tools/bazel/image/vs/host:asic_config_checksum"] + ["//files/image_config:hft/hft.env", "//files/scripts:hft.sh", ":sonic-vs.bin", ":squashfs", ":docker_store", "//tools/bazel/image/kernel:metadata", "//tools/bazel/image/vs/metadata:containers.json", ":build_identity", ":expected_host_packages.json", "//src/sonic-fips:host-packages.json", "//tools/bazel/image/vs/metadata:image_version", "@sonic_build_infra//tools/build_tools:unsquashfs", "//tools/bazel/image/vs/host:localedef"],
+    args = ["--container-host-files", "$(rootpaths :container_host_files)", "--asic-config-checksum=$(rootpath //tools/bazel/image/vs/host:asic_config_checksum)"] + ["--hft-settings=$(rootpath //files/image_config:hft/hft.env)", "--hft-service-script=$(rootpath //files/scripts:hft.sh)", "--image=$(rootpath :sonic-vs.bin)", "--squashfs=$(rootpath :squashfs)", "--docker=$(rootpath :docker_store)", "--kernel=$(rootpath //tools/bazel/image/kernel:metadata)", "--containers=$(rootpath //tools/bazel/image/vs/metadata:containers.json)", "--identity=$(rootpath :build_identity)", "--expected-host=$(rootpath :expected_host_packages.json)", "--fips=$(rootpath //src/sonic-fips:host-packages.json)", "--version=$(rootpath //tools/bazel/image/vs/metadata:image_version)", "--unsquashfs=$(rootpath @sonic_build_infra//tools/build_tools:unsquashfs)", "--localedef=$(rootpath //tools/bazel/image/vs/host:localedef)"] + select({":debug": ["--variant=debug"], "//conditions:default": ["--variant=runtime"]}) + select({":fips_enabled": ["--enable-fips"], "//conditions:default": []}) + select({":dhcp_server": ["--include-dhcp-server"], "//conditions:default": []}) + select({":kubernetes_master": ["--kubernetes-master"], "//conditions:default": []}) + _IMAGE_REFERENCE_ARGS,
 )
 
 py_test(
