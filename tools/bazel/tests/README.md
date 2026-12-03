@@ -18,6 +18,9 @@ Run the self-contained unit tests from the repository root:
 python3 -B -m unittest discover -s tools/bazel/tests -p '*_test.py'
 ```
 
+The VS installer job requires the slave-image publisher's runner labels plus
+the custom `"128"` label. This label is a scheduling constraint, not a resource request.
+
 The suite uses Python 3, Make, Bash, Git, `j2` from `j2cli`, `jq`, a C compiler,
 `readelf`, `objcopy`, `strip` and GDB. The Make tests use a controlled Bazel executable and small local
 archives; AMD64 P4RT split-debug checks use `.build-id` debug ELFs and GDB. Fixture generators also live here so CI's real Bazel cache and Make
