@@ -47,12 +47,17 @@ class AzureVsDiskTest(unittest.TestCase):
         stages = {s["stage"]: s for s in pipeline["stages"] if "stage" in s}
         for name in ("BuildVS", "Build"):
             self.assertIn("eq(variables['bazelVsT0Repository'], 'none')", stages[name]["condition"])
-        self.assertIn("in(dependencies.BuildVS.result, 'Succeeded', 'SucceededWithIssues')",
-                      stages["Test"]["condition"])
+        test = stages["Test"]
+        t0 = test["${{ if ne(variables.bazelVsT0Repository, 'none') }}"]
+        legacy = test["${{ else }}"]
+        self.assertEqual(legacy["dependsOn"], "BuildVS")
+        self.assertIn("SKIP_VSTEST", legacy["condition"])
+        self.assertIn("in(dependencies.BuildVS.result, 'Succeeded', 'SucceededWithIssues')", legacy["condition"])
+        self.assertTrue(any("pr_test_template.yml" in job.get("template", "") for job in legacy["jobs"]))
 
         entry = next(s for s in pipeline["stages"] if s.get("template") == ".azure-pipelines/bazel-vs-t0.yml")
         pilot = yaml.safe_load((ROOT / entry["template"]).read_text())
-        import_stage, t0 = pilot["stages"]
+        import_stage, = pilot["stages"]
         self.assertEqual(import_stage["condition"], "and(succeeded(), ne(variables['bazelVsT0Repository'], 'none'), "
                          "eq(variables['bazelVsT0DiskReady'], 'true'))")
         checkout, download, publish = import_stage["jobs"][0]["steps"]
@@ -66,9 +71,8 @@ class AzureVsDiskTest(unittest.TestCase):
 
         self.assertEqual(t0["dependsOn"], import_stage["stage"])
         self.assertIn("eq(dependencies.ImportBazelVS.result, 'Succeeded')", t0["condition"])
-        test_revision = next(v for v in t0["variables"] if v.get("name") == "sonicMgmtCommit")
-        self.assertEqual(test_revision["value"], "$[ resources.repositories['sonic-mgmt'].version ]")
         job, = t0["jobs"]
+        self.assertEqual(job["variables"]["sonicMgmtCommit"], "$[ resources.repositories['sonic-mgmt'].version ]")
         checkout, lifecycle = job["steps"]
         self.assertEqual(checkout["checkout"], "sonic-mgmt")
         self.assertEqual(lifecycle["template"], ".azure-pipelines/run-test-elastictest-template.yml@sonic-mgmt")
