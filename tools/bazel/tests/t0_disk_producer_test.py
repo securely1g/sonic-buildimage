@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,8 @@ class T0DiskProducerTest(unittest.TestCase):
         upload = next(step for step in job["steps"] if step.get("id") == "t0_disk_upload")
         self.assertEqual(build["if"], "env.SONIC_VS_T0_DISK == '1'")
         self.assertEqual(upload["if"], build["if"])
+        self.assertNotIn("sonic-slave-run", build["run"])
+        self.assertIn("python3 -B -m tools.bazel.ci.build_t0_disk", build["run"])
         self.assertEqual([Path(item).name for item in upload["with"]["path"].splitlines()],
                          ["sonic-vs.img.gz", "revision.txt", "SHA256SUMS"])
 
@@ -61,43 +64,108 @@ class T0DiskProducerTest(unittest.TestCase):
             installer.write_bytes(b"installer from the VS job")
             revision = "a" * 40
             (work / "artifacts/vs/build-revision.txt").write_text(revision + "\n")
-            make = work / "make"
-            make.write_text("#!/bin/bash\nset -eu\n"
-                            '[[ "$*" == *"BLDENV=trixie sonic-slave-run"* ]]\n'
-                            'command="${!#}"\nbash -ec "${command#SONIC_RUN_CMDS=}"\n'
-                            'if [[ -n ${MUTATE_INSTALLER:-} ]]; then echo new > target/sonic-vs.bin; fi\n')
-            make.chmod(0o755)
+            for name in ("make", "docker"):
+                command = work / name
+                command.write_text("#!/bin/sh\necho 'Unexpected container/build invocation' >&2\nexit 99\n")
+                command.chmod(0o755)
             bazel = work / "bazel"
             bazel.write_text("#!" + sys.executable + "\n" + """
-import json, pathlib, sys
+import json, os, pathlib, sys
 args = sys.argv[1:]
+startup = args[:args.index("build")]
+assert "--batch" in startup
+assert "--experimental_convenience_symlinks=ignore" in args
+output_base, = [arg.split("=", 1)[1] for arg in startup if arg.startswith("--output_base=")]
+events, = [arg.split("=", 1)[1] for arg in args if arg.startswith("--build_event_json_file=")]
+assert pathlib.Path(output_base).parent == pathlib.Path(events).parent
+cache = pathlib.Path(os.environ["SONIC_BAZEL_CACHE_SOURCE"])
+assert pathlib.Path(output_base).parents[1] == cache
+assert pathlib.Path(os.environ["BAZELISK_HOME"]) == cache / "bazelisk"
+seen = pathlib.Path("seen-output-bases")
+previous = seen.read_text().splitlines() if seen.exists() else []
+assert output_base not in previous, "The boot action must not reuse an incremental action cache"
+with seen.open("a") as stream:
+    stream.write(output_base + "\\n")
 assert "--//tools/bazel/image/vs:kvm_installer=//:target/sonic-vs.bin" in args
+assert "--//tools/bazel/image/vs:kvm_require_acceleration=true" in args
 assert "--remote_cache=grpc://cache.test" in args and "--jobs=2" in args
+assert "--remote_upload_local_results=false" in args
+assert "--experimental_remote_downloader=grpc://cache.test" in args
+cache = pathlib.Path(os.environ["SONIC_BAZEL_CACHE_SOURCE"])
+assert "--repository_cache=" + str(cache / "repository_cache") in args
+disk_caches = [arg for arg in args if arg.startswith("--disk_cache=")]
+assert disk_caches[-1] == ("--disk_cache=" if os.environ.get("NO_DISK_CACHE") else
+                           "--disk_cache=" + str(cache / "disk_cache"))
+assert "--repo_contents_cache=" + os.environ["SONIC_BAZEL_REPO_CONTENTS_SOURCE"] in args
+assert "--distdir=" + str(cache / "distdir/ape-1.0.1") in args
+assert "--distdir=" + str(cache / "distdir/rules_gzip-1.0.0") in args
+assert not any("=/bazel_cache" in arg or "=/bazel_repo_contents_cache" in arg for arg in args)
 disk, = [arg for arg in args if arg.startswith("//")]
 assert disk == "//tools/bazel/image/vs:sonic-vs.img.gz"
+assert args.count("build") == 1
 output = pathlib.Path("image-output").resolve()
 output.write_bytes(b"disk:" + pathlib.Path("target/sonic-vs.bin").read_bytes())
-events, = [arg.split("=", 1)[1] for arg in args if arg.startswith("--build_event_json_file=")]
+mode = os.environ.get("BAZEL_RESULT", "success")
+if mode == "failed-action":
+    print("KVM acceleration is required; refusing TCG fallback", file=sys.stderr)
+    sys.exit(1)
+if os.environ.get("MUTATE_INSTALLER"):
+    pathlib.Path("target/sonic-vs.bin").write_bytes(b"unexpected replacement")
 pathlib.Path(events).write_text(json.dumps({"id": {"targetCompleted": {"label": disk}}, "completed": {
-    "success": True, "outputGroup": [{"name": "default", "inlineFiles": [{"uri": output.as_uri()}]}]}}))
+    "success": mode != "failed-event", "outputGroup": [{"name": "default", "inlineFiles": [{"uri": output.as_uri()}]}]}}))
 """)
             bazel.chmod(0o755)
             env = dict(PATH=str(work) + os.pathsep + os.defpath, PYTHONPATH=str(ROOT), GITHUB_SHA=revision,
-                       BAZEL=str(bazel), BAZEL_CONTAINER_ARGS="--jobs=2", SONIC_BAZEL_REMOTE_CACHE="grpc://cache.test",
-                       SONIC_CI_CONTAINER_LABEL="fixture=vs")
+                       BAZEL=str(bazel), BAZEL_CONTAINER_ARGS=(
+                           "--jobs=2 --repo_contents_cache=/bazel_repo_contents_cache "
+                           "--experimental_remote_downloader=grpc://cache.test "
+                           "--distdir=/bazel_cache/distdir/ape-1.0.1 "
+                           "--distdir=/bazel_cache/distdir/rules_gzip-1.0.0"),
+                       SONIC_BAZEL_REMOTE_CACHE="grpc://cache.test", SONIC_BAZEL_REMOTE_UPLOAD="n",
+                       SONIC_BAZEL_CACHE_SOURCE=str(work / "runner cache"),
+                       SONIC_BAZEL_REPO_CONTENTS_SOURCE=str(work / "runner repo contents"))
             def run(**overrides):
-                return subprocess.run(["bash", "-c", build["run"]], cwd=work, env=dict(env, **overrides),
+                settings = {key: value for key, value in dict(env, **overrides).items() if value is not None}
+                return subprocess.run(["bash", "-c", build["run"]], cwd=work, env=settings,
                                       capture_output=True, text=True)
 
             result = run(GITHUB_SHA="b" * 40)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((work / "image-output").exists())
-            result = run()
-            self.assertEqual(result.returncode, 0, result.stderr)
             artifact = work / "artifacts/t0"
-            disk = (artifact / "sonic-vs.img.gz").read_bytes()
-            self.assertEqual(disk, b"disk:" + installer.read_bytes())
-            self.assertEqual((artifact / "revision.txt").read_text(), revision + "\n")
-            self.assertEqual((artifact / "SHA256SUMS").read_text(),
-                             hashlib.sha256(disk).hexdigest() + "  sonic-vs.img.gz\n")
-            self.assertNotEqual(run(MUTATE_INSTALLER="1").returncode, 0)
+            for missing in ("SONIC_BAZEL_CACHE_SOURCE", "SONIC_BAZEL_REPO_CONTENTS_SOURCE"):
+                with self.subTest(missing=missing):
+                    result = run(**{missing: None})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(missing, result.stderr)
+                    self.assertFalse((work / "image-output").exists())
+                    self.assertFalse(artifact.exists())
+
+            for mode in ("failed-action", "failed-event"):
+                with self.subTest(mode=mode):
+                    result = run(BAZEL_RESULT=mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(artifact.exists())
+                    if mode == "failed-action":
+                        self.assertIn("KVM acceleration is required", result.stderr)
+
+            for extra in ({}, {"NO_DISK_CACHE": "1", "BAZEL_CONTAINER_ARGS": env["BAZEL_CONTAINER_ARGS"] + " --disk_cache="}):
+                with self.subTest(extra=extra):
+                    result = run(**extra)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    disk = (artifact / "sonic-vs.img.gz").read_bytes()
+                    self.assertEqual(disk, b"disk:" + installer.read_bytes())
+                    self.assertEqual((artifact / "revision.txt").read_text(), revision + "\n")
+                    self.assertEqual((artifact / "SHA256SUMS").read_text(),
+                                     hashlib.sha256(disk).hexdigest() + "  sonic-vs.img.gz\n")
+                    result = run(BAZEL_RESULT="failed-action")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("KVM acceleration is required", result.stderr)
+                    self.assertEqual((artifact / "sonic-vs.img.gz").read_bytes(), disk)
+                    shutil.rmtree(artifact)
+
+            result = run(MUTATE_INSTALLER="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAILED", result.stdout)
+            self.assertFalse((artifact / "revision.txt").exists())
+            self.assertFalse((artifact / "SHA256SUMS").exists())

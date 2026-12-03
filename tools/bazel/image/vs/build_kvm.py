@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import re
 import shutil
@@ -36,7 +37,8 @@ VERIFIED_ROUTING_IMAGE = (
     f'repo=$({ROUTING_REPO}) && '
     f"""expected=$(jq -er --arg tag "$repo:latest" '.[$tag]' {INVENTORY}) && """
     """actual=$(docker image inspect --format '{{.Id}}' -- "$repo:latest") && """
-    'test "$actual" = "$expected"'
+    'test "$actual" = "$expected" && '
+    'printf "Verified Docker inventory %s and %s:latest %s\\n" "$receipt" "$repo" "$actual"'
 )
 
 
@@ -94,11 +96,40 @@ def onie_scratch_disks(directory, media):
     return disks
 
 
+def check_kvm(args):
+    """Prove the action's pinned QEMU can create an accelerated VM before installing."""
+    requests = "\n".join(json.dumps(request) for request in (
+        {"execute": "qmp_capabilities"},
+        {"execute": "query-kvm", "id": "kvm"},
+        {"execute": "quit"},
+    )) + "\n"
+    try:
+        result = subprocess.run([
+            args.qemu, "-L", args.qemu_data,
+            "-machine", "q35,smm=on,accel=kvm", "-cpu", "qemu64,+ssse3",
+            "-m", "128", "-nodefaults", "-display", "none", "-S", "-qmp", "stdio",
+        ], input=requests, capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        raise RuntimeError(f"KVM is required for this disk; QEMU's action-local probe failed: {detail}") from None
+    try:
+        replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        enabled = any(reply.get("id") == "kvm" and
+                      reply.get("return") == {"enabled": True, "present": True}
+                      for reply in replies)
+    except (ValueError, AttributeError):
+        enabled = False
+    if not enabled:
+        raise RuntimeError("KVM is required for this disk; QEMU did not confirm enabled KVM in the Bazel action")
+    print("VS disk: action-local QEMU confirmed KVM acceleration", flush=True)
+
+
 @contextmanager
 def guest(args, disk, nvram, installing, scratch_disks=()):
+    accelerator = "kvm" if getattr(args, "require_kvm", False) else "kvm:tcg"
     command = [
         "-L", str(args.qemu_data),
-        "-machine", "q35,smm=on,accel=kvm:tcg", "-m", str(args.guest_memory_mib),
+        "-machine", "q35,smm=on,accel=" + accelerator, "-m", str(args.guest_memory_mib),
         # The AMD64 SymCrypt runtime uses SSSE3, including during first-boot
         # SSH key generation. QEMU's default qemu64 CPU omits this feature.
         "-cpu", "qemu64,+ssse3",
@@ -151,9 +182,11 @@ def require_command(console, command):
         raise RuntimeError(f"VM command failed with status {status}: {command}")
 
 
-def verify_routing_image(console):
+def verify_routing_image(console, *, require_bundle=False):
     """Wait for the installed Docker store, then check its configured FRR image."""
-    bundle = checked_command(console, BOOT_BUNDLE) == 0
+    # The T0 runner installs a Make image configured with DOCKER_LOAD_ON_BOOT=y.
+    # Missing inventory on that lane must fail the receipt/identity check.
+    bundle = require_bundle or checked_command(console, BOOT_BUNDLE) == 0
     # A cold boot bundle took over 14 minutes to import under QEMU TCG.
     # The daemon accepts requests during ExecStartPost, before tags are ready.
     deadline = time.monotonic() + (3600 if bundle else 600)
@@ -200,6 +233,10 @@ def install_onie_media(console):
         raise RuntimeError("ONIE returned before reporting a successful SONiC install")
 
 
+def report_duration(stage, started):
+    print(f"VS disk: {stage} took {time.monotonic() - started:.1f}s", flush=True)
+
+
 def verify_disk(args, disk, scratch, username, password):
     """Boot writable scratch copies; first boot must not mutate the published disk or NVRAM."""
     overlay = scratch / "check.qcow2"
@@ -209,16 +246,19 @@ def verify_disk(args, disk, scratch, username, password):
     if args.uefi_vars:
         nvram = scratch / "check-vars.fd"
         shutil.copyfile(args.uefi_vars, nvram)
+    boot_start = time.monotonic()
     with guest(args, overlay, nvram, installing=False) as console:
         # check_boot pauses serial logging while sending credentials. Keep the
         # authentication buffer out of errors while preserving kernel boot logs.
         try:
-            check_boot(console, username, password, run_command=require_command,
-                       commands=("uptime", "mountpoint -q /host",
-                                 "test -s /etc/sonic/sonic_version.yml",
-                                 "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id",
-                                 'test -d "/lib/modules/$(uname -r)"'))
-            verify_routing_image(console)
+            check_boot(console, username, password, run_command=require_command, commands=())
+            report_duration("SONiC boot to guest login", boot_start)
+            for command in ("uptime", "mountpoint -q /host", "test -s /etc/sonic/sonic_version.yml",
+                            "grep -Eq '^[0-9a-f]{32}$' /etc/machine-id", 'test -d "/lib/modules/$(uname -r)"'):
+                require_command(console, command)
+            docker_start = time.monotonic()
+            verify_routing_image(console, require_bundle=args.require_kvm)
+            report_duration("Docker readiness and FRR verification", docker_start)
             require_command(console, "sync")
         except (pexpect.TIMEOUT, pexpect.EOF):
             raise RuntimeError("VS guest did not complete its login and CLI checks") from None
@@ -228,6 +268,8 @@ def verify_disk(args, disk, scratch, username, password):
 
 
 def build_disk(args):
+    if getattr(args, "require_kvm", False):
+        check_kvm(args)
     username = setting(args.config, "DEFAULT_USERNAME")
     password = setting(args.config, "DEFAULT_PASSWORD")
     disk_gib = int(setting(args.image_config, "KVM_IMAGE_DISK_SIZE"))
@@ -237,12 +279,16 @@ def build_disk(args):
         if args.uefi_vars:
             shutil.copyfile(args.qemu_data / "edk2-i386-vars.fd", args.uefi_vars)
         staging = onie_scratch_disks(Path(scratch), args.installer_media)
+        install_start = time.monotonic()
         with guest(args, disk, args.uefi_vars, installing=True, scratch_disks=staging) as console:
             install_from_onie(console, install_in_rescue=install_onie_media)
+        report_duration("ONIE boot and installation", install_start)
         verify_disk(args, disk, Path(scratch), username, password)
         subprocess.run([args.qemu_img, "check", "-f", "qcow2", disk], check=True)
+        compression_start = time.monotonic()
         with args.output.open("wb") as compressed:
             subprocess.run([args.pigz, "-n", "-c", disk], stdout=compressed, check=True)
+        report_duration("QCOW2 compression", compression_start)
 
 
 def main():
@@ -258,6 +304,8 @@ def main():
     disk.add_argument("--platform", required=True)
     disk.add_argument("--asics", required=True, type=int, choices=(1, 4, 6))
     disk.add_argument("--uefi-vars", type=Path)
+    disk.add_argument("--require-kvm", action="store_true",
+                      help="Require action-local KVM acceleration for installation and verification")
     args = parser.parse_args()
     if args.stage == "media":
         prepare_media(args)

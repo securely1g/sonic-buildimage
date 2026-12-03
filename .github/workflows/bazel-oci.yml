@@ -1368,9 +1368,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_SHA" = "$(cat artifacts/vs/build-revision.txt)"
           sha256sum target/sonic-vs.bin > artifacts/vs/t0-installer.sha256
-          make -f Makefile.work BLDENV=trixie sonic-slave-run \
-            SONIC_BUILDER_EXTRA_CMDLINE="--label $SONIC_CI_CONTAINER_LABEL -e BAZEL -e BAZEL_CONTAINER_ARGS" \
-            SONIC_RUN_CMDS='python3 -B -m tools.bazel.ci.build_t0_disk'
+          BAZELISK_HOME="${SONIC_BAZEL_CACHE_SOURCE:?}/bazelisk" python3 -B -m tools.bazel.ci.build_t0_disk
           sha256sum --check artifacts/vs/t0-installer.sha256
           cp artifacts/vs/build-revision.txt artifacts/t0/revision.txt
           (cd artifacts/t0 && sha256sum sonic-vs.img.gz > SHA256SUMS)
