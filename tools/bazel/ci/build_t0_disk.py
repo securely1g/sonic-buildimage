@@ -17,20 +17,18 @@ def main():
         vs + "kvm_installer": "//:target/sonic-vs.bin",
         vs + "kvm_require_acceleration": "true",
     }, "amd64", cache_directory=cache_directory)
-    # The build slave mounts these runner-owned caches at fixed paths. Keep
-    # the same caches and explicit overrides when invoking Bazel on the host.
+    # Extracted repositories can contain absolute symlinks into the slave's
+    # output base (e.g. rules_python's bin/python3). Materialize them beside
+    # this invocation's output base. Downloaded archives and actions are shared.
+    options = [option for option in options if not option.startswith("--repo_contents_cache=")]
     for index, option in enumerate(options):
         flag, equals, value = option.partition("=")
-        if flag not in ("--repository_cache", "--disk_cache", "--repo_contents_cache", "--distdir"):
+        if flag not in ("--repository_cache", "--disk_cache", "--distdir"):
             continue
-        for mount, variable in (("/bazel_cache", "SONIC_BAZEL_CACHE_SOURCE"),
-                                ("/bazel_repo_contents_cache", "SONIC_BAZEL_REPO_CONTENTS_SOURCE")):
-            if value == mount or value.startswith(mount + "/"):
-                source = os.environ.get(variable)
-                if not source:
-                    raise ValueError(f"Runner cache mapping requires {variable} for {option}")
-                options[index] = flag + equals + str(Path(source).expanduser().resolve()) + value[len(mount):]
-                break
+        if value == "/bazel_cache" or value.startswith("/bazel_cache/"):
+            if not cache_directory:
+                raise ValueError(f"Runner cache mapping requires SONIC_BAZEL_CACHE_SOURCE for {option}")
+            options[index] = flag + equals + str(Path(cache_directory).expanduser().resolve()) + value[len("/bazel_cache"):]
     # The installer populates the mounted Bazelisk cache. The runner needs no
     # Bazel installation on PATH. Explicit binary paths support local runs.
     bazel = os.environ.get("BAZEL", "bazel")
@@ -48,6 +46,7 @@ def main():
         subprocess.run([
             bazel, "--batch", "--output_base=" + str(Path(directory) / "bazel"),
             build_container_batch.EXPORT_POLICY, "build", *options,
+            "--repo_contents_cache=" + str(Path(directory) / "repos"),
             # The Make checkout already has its own bazel-bin/bazel-out links.
             "--experimental_convenience_symlinks=ignore",
             "--build_event_json_file=" + str(events),

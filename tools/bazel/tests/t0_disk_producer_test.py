@@ -96,7 +96,10 @@ assert "--repository_cache=" + str(cache / "repository_cache") in args
 disk_caches = [arg for arg in args if arg.startswith("--disk_cache=")]
 assert disk_caches[-1] == ("--disk_cache=" if os.environ.get("NO_DISK_CACHE") else
                            "--disk_cache=" + str(cache / "disk_cache"))
-assert "--repo_contents_cache=" + os.environ["SONIC_BAZEL_REPO_CONTENTS_SOURCE"] in args
+# Extracted repositories can contain absolute links into the slave or an old
+# output base. Each boot owns its extracted repositories alongside its output base.
+contents_caches = [arg for arg in args if arg.startswith("--repo_contents_cache=")]
+assert contents_caches == ["--repo_contents_cache=" + str(pathlib.Path(output_base).parent / "repos")]
 assert "--distdir=" + str(cache / "distdir/ape-1.0.1") in args
 assert "--distdir=" + str(cache / "distdir/rules_gzip-1.0.0") in args
 assert not any("=/bazel_cache" in arg or "=/bazel_repo_contents_cache" in arg for arg in args)
@@ -133,13 +136,11 @@ pathlib.Path(events).write_text(json.dumps({"id": {"targetCompleted": {"label": 
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((work / "image-output").exists())
             artifact = work / "artifacts/t0"
-            for missing in ("SONIC_BAZEL_CACHE_SOURCE", "SONIC_BAZEL_REPO_CONTENTS_SOURCE"):
-                with self.subTest(missing=missing):
-                    result = run(**{missing: None})
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(missing, result.stderr)
-                    self.assertFalse((work / "image-output").exists())
-                    self.assertFalse(artifact.exists())
+            result = run(SONIC_BAZEL_CACHE_SOURCE=None)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SONIC_BAZEL_CACHE_SOURCE", result.stderr)
+            self.assertFalse((work / "image-output").exists())
+            self.assertFalse(artifact.exists())
 
             for mode in ("failed-action", "failed-event"):
                 with self.subTest(mode=mode):
@@ -149,7 +150,14 @@ pathlib.Path(events).write_text(json.dumps({"id": {"targetCompleted": {"label": 
                     if mode == "failed-action":
                         self.assertIn("KVM acceleration is required", result.stderr)
 
-            for extra in ({}, {"NO_DISK_CACHE": "1", "BAZEL_CONTAINER_ARGS": env["BAZEL_CONTAINER_ARGS"] + " --disk_cache="}):
+            for extra in (
+                {},
+                {"SONIC_BAZEL_REPO_CONTENTS_SOURCE": None},
+                {"BAZEL_CONTAINER_ARGS": env["BAZEL_CONTAINER_ARGS"].replace(
+                    "--repo_contents_cache=/bazel_repo_contents_cache", "")},
+                {"NO_DISK_CACHE": "1", "BAZEL_CONTAINER_ARGS": env["BAZEL_CONTAINER_ARGS"] +
+                 " --repo_contents_cache=/old/output-base/repos --disk_cache="},
+            ):
                 with self.subTest(extra=extra):
                     result = run(**extra)
                     self.assertEqual(result.returncode, 0, result.stderr)
