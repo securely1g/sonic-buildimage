@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from zipfile import ZipFile
 
@@ -30,7 +30,7 @@ class ImportDiskTest(unittest.TestCase):
         self.run = {"id": 13, "repository": {"id": 5, "full_name": self.repo},
                     "head_repository": {"id": 5}, "path": importer.WORKFLOW,
                     "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
-                    "run_attempt": 2, "head_sha": self.revision}
+                    "run_attempt": 2, "head_sha": self.revision, "head_branch": f"bazel-t0-{self.revision}"}
         self.job = {"name": importer.JOB, "id": 31, "conclusion": "success",
                     "steps": [{"name": name, "conclusion": "success"} for name in importer.STEPS]}
         self.upload = next(step for step in self.job["steps"] if step["name"] == importer.UPLOAD_STEP)
@@ -51,7 +51,7 @@ class ImportDiskTest(unittest.TestCase):
         self.zip = stream.getvalue()
         self.artifact.update(digest="sha256:" + hashlib.sha256(self.zip).hexdigest(), size_in_bytes=len(self.zip))
 
-    def run_import(self, *, missing_asset=None, artifacts=None):
+    def run_import(self, *, missing_asset=None, artifacts=None, wait_minutes=0):
         prefix = f"https://api.github.com/repos/{self.repo}/actions/runs/13"
         reply = {prefix: self.run, prefix + "/attempts/2/jobs?per_page=100": {"jobs": [self.job]},
                  prefix + "/artifacts?name=sonic-vs-t0-amd64&per_page=100": {
@@ -68,7 +68,7 @@ class ImportDiskTest(unittest.TestCase):
             return io.BytesIO(json.dumps(reply[url]).encode())
         with patch.object(importer, "open_release_asset", asset), patch.object(importer, "open_https", github):
             with redirect_stdout(io.StringIO()):
-                importer.import_disk(self.repo, self.revision, self.target, run_id=13)
+                importer.import_disk(self.repo, self.revision, self.target, run_id=13, wait_minutes=wait_minutes)
 
     def test_republish_checked_out_commit_and_disk_in_azure_layout(self):
         """The dispatch and the disk must both match Azure’s checked-out PR merge."""
@@ -93,6 +93,49 @@ class ImportDiskTest(unittest.TestCase):
                 with patch.object(importer.time, "sleep", side_effect=AssertionError("must not wait")), \
                      self.assertRaisesRegex(ValueError, "has not passed"):
                     self.run_import()
+        self.assertFalse(self.target.exists())
+
+    def test_waits_for_this_revision_and_for_the_receipted_run_to_finish(self):
+        """Azure may start before dispatch and see the release while the publisher is still running."""
+        missing = HTTPError("release", 404, "not yet published", {}, None)
+        running = dict(self.run, status="in_progress", conclusion=None)
+        api = Mock(side_effect=[{"workflow_runs": []}, {"workflow_runs": [running]}, running, self.run])
+        with patch.object(importer, "producer_receipt", side_effect=[missing, missing, self.receipt]), \
+                patch.object(importer.time, "sleep") as sleep, redirect_stdout(io.StringIO()):
+            result = importer.published_run(self.repo, self.revision, "release", None, api, float("inf"))
+        self.assertEqual(result, (self.receipt, self.run))
+        lookup = (f"actions/workflows/bazel-oci.yml/runs?event=workflow_dispatch&head_sha={self.revision}"
+                  f"&branch=bazel-t0-{self.revision}&per_page=1")
+        self.assertEqual(api.call_args_list, [call(lookup), call(lookup), call("actions/runs/13"), call("actions/runs/13")])
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_missing_release_distinguishes_a_failed_finished_and_absent_producer(self):
+        """A failed run is terminal; a successful run allows one release propagation interval."""
+        missing = HTTPError("release", 404, "not yet published", {}, None)
+        with patch.object(importer, "producer_receipt", side_effect=missing), patch.object(importer.time, "sleep") as sleep, \
+                redirect_stdout(io.StringIO()):
+            for result in ("failure", "cancelled", "timed_out"):
+                with self.subTest(result=result), self.assertRaisesRegex(ValueError, result):
+                    importer.published_run(self.repo, self.revision, "release", 13,
+                                           Mock(return_value=dict(self.run, conclusion=result)), float("inf"))
+            sleep.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "no release receipt"):
+                importer.published_run(self.repo, self.revision, "release", 13, Mock(return_value=self.run), float("inf"))
+            sleep.assert_called_once()
+            sleep.reset_mock()
+            with patch.object(importer.time, "monotonic", side_effect=[50, 60]), self.assertRaises(TimeoutError):
+                importer.published_run(self.repo, self.revision, "release", None, Mock(return_value={"workflow_runs": []}), 60)
+            sleep.assert_called_once_with(10)
+
+    def test_waiting_still_rejects_an_invalid_published_disk_immediately(self):
+        with patch.object(importer.time, "sleep", side_effect=AssertionError("must not wait")):
+            with patch.dict(self.receipt, revision="c" * 40), self.assertRaisesRegex(ValueError, "different repository or source"):
+                self.run_import(wait_minutes=10)
+            with patch.dict(self.run, head_branch="master"), self.assertRaisesRegex(ValueError, "producer ref"):
+                self.run_import(wait_minutes=10)
+            self.make_zip(disk_sha="b" * 64)
+            with self.assertRaisesRegex(ValueError, "Disk SHA-256"):
+                self.run_import(wait_minutes=10)
         self.assertFalse(self.target.exists())
 
     def test_rejects_pr_head_dispatch_for_azure_merge(self):

@@ -35,12 +35,6 @@ resources:
     name: sonic-net/sonic-buildimage
     endpoint: sonic-net
     ref: master
-  # This pilot ref advances to the tested merge commit after GitHub publishes its disk.
-  - repository: publishedT0Disk
-    type: github
-    name: securely1g/sonic-buildimage
-    endpoint: sonic-net
-    ref: refs/heads/bazel-t0-31303-published
 
 parameters:
 - name: TIMEOUT_IN_MINUTES_PR_TEST
@@ -71,11 +65,6 @@ variables:
     value: sonic-net/sonic-buildimage
   ${{ else }}:
     value: none
-- name: bazelVsT0DiskReady
-  ${{ if eq(variables.bazelVsT0Repository, 'securely1g/sonic-buildimage') }}:
-    value: $[ and(ne(resources.repositories.publishedT0Disk.version, ''), eq(resources.repositories.publishedT0Disk.version, variables['Build.SourceVersion'])) ]
-  ${{ else }}:
-    value: 'true'
 - name: BUILD_BRANCH
   ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
     value: $(System.PullRequest.TargetBranch)

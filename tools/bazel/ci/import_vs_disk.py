@@ -46,17 +46,69 @@ def copy_with_hash(source, destination, expected_size):
     return digest.hexdigest()
 
 
-def select_artifact(repository, run_id, revision, api):
+def published_run(repository, revision, release, expected_run, api, deadline):
+    """Wait for a publication from this checkout; only an absent receipt is provisional."""
+    receipt = None
+    last_unpublished = None
+    while True:
+        if receipt is None:
+            try:
+                receipt = producer_receipt(f"{release}/producer.json")
+            except HTTPError as error:
+                if error.code != 404 or deadline is None:
+                    raise
+                error.close()
+            else:
+                require(receipt["repository"] == repository and receipt["revision"] == revision,
+                        "Producer receipt identifies a different repository or source revision")
+                require(type(receipt["run_id"]) is int and receipt["run_id"] > 0
+                        and (expected_run is None or receipt["run_id"] == expected_run), "Unexpected producer run ID")
+
+        run_id = receipt["run_id"] if receipt is not None else expected_run
+        if run_id is not None:
+            run = api(f"actions/runs/{run_id}")
+            require(run["id"] == run_id, "Unexpected producer run ID")
+        else:
+            # A dispatch on any other branch may build a different configuration at this SHA.
+            runs = api(f"actions/workflows/{Path(WORKFLOW).name}/runs?event=workflow_dispatch"
+                       f"&head_sha={revision}&branch=bazel-t0-{revision}&per_page=1")["workflow_runs"]
+            run = next(iter(runs), None)
+
+        status = f"Waiting for a T0 producer for {repository} at {revision}"
+        if run is not None:
+            require(run["repository"]["full_name"] == repository
+                    and run["head_repository"]["id"] == run["repository"]["id"]
+                    and run["event"] == "workflow_dispatch" and run["path"] == WORKFLOW,
+                    "Unexpected producer repository or workflow")
+            require(run["head_sha"] == revision, "Workflow dispatch commit differs from the Azure checkout")
+            require(run["head_branch"] == f"bazel-t0-{revision}", "Unexpected T0 producer ref")
+            status = f"https://github.com/{repository}/actions/runs/{run['id']} ({run['status']})"
+            if receipt is not None:
+                require(receipt["run_attempt"] == run["run_attempt"], "Release receipt differs from GitHub's attempt")
+            if run["status"] == "completed":
+                require(run["conclusion"] == "success",
+                        f"Producer run {run['id']} has not passed ({run['conclusion']})")
+                if receipt is not None:
+                    return receipt, run
+                # The job may have published between the release 404 and the run status request.
+                attempt = (run["id"], run["run_attempt"])
+                require(attempt != last_unpublished, f"Successful producer run {run['id']} has no release receipt")
+                last_unpublished = attempt
+                status += "; waiting for its release receipt"
+        if deadline is None:
+            raise ValueError(f"Producer has not passed: {status}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {repository} at {revision}: {status}")
+        delay = min(120, remaining)
+        print(f"{status}; checking again in {delay:.0f}s", flush=True)
+        time.sleep(delay)
+
+
+def select_artifact(run, api):
     """Tie the artifact to a successful, boot-tested single-ASIC FIPS/DHCP run."""
+    run_id = run["id"]
     run_path = f"actions/runs/{run_id}"
-    run = api(run_path)
-    require(run["id"] == run_id and run["repository"]["full_name"] == repository
-            and run["head_repository"]["id"] == run["repository"]["id"]
-            and run["event"] == "workflow_dispatch" and run["path"] == WORKFLOW,
-            "Unexpected producer repository or workflow")
-    require(run["head_sha"] == revision, "Workflow dispatch commit differs from the Azure checkout")
-    require(run["status"] == "completed" and run["conclusion"] == "success",
-            f"Producer run {run_id} has not passed ({run['status']}, {run['conclusion']})")
     jobs = api(f'{run_path}/attempts/{run["run_attempt"]}/jobs?per_page=100')["jobs"]
     producers = [job for job in jobs if job["name"] == JOB and job["conclusion"] == "success"]
     require(len(producers) == 1, "Expected one successful VS installer job")
@@ -100,7 +152,7 @@ def open_release_asset(url):
 
 
 def producer_receipt(url):
-    """The Azure worker consumes an already published release for this revision."""
+    """Read the bounded release receipt for one exact revision."""
     with open_release_asset(url) as response:
         data = response.read(16 * 1024 + 1)
     require(len(data) <= 16 * 1024, "Oversized producer receipt")
@@ -146,27 +198,21 @@ def unpack_disk(archive, revision, output):
     return actual
 
 
-def import_disk(repository, revision, output, *, run_id=None):
+def import_disk(repository, revision, output, *, run_id=None, wait_minutes=0):
     require(re.fullmatch(r"[A-Za-z0-9-]+/sonic-buildimage", repository), "Invalid producer repository")
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "Expected a full Azure checkout revision")
     release = f"https://github.com/{repository}/releases/download/bazel-t0-{revision}"
-    receipt = producer_receipt(f"{release}/producer.json")
-    require(receipt["repository"] == repository and receipt["revision"] == revision,
-            "Producer receipt identifies a different repository or source revision")
-    require(type(receipt["run_id"]) is int and receipt["run_id"] > 0
-            and (run_id is None or receipt["run_id"] == run_id), "Unexpected producer run ID")
-    run_id = receipt["run_id"]
-    # Only transient REST failures share this retry budget. Missing artifacts and
-    # incomplete runs fail immediately so the worker never waits for a producer.
-    deadline = time.monotonic() + 60
+    require(wait_minutes >= 0, "Wait duration cannot be negative")
+    deadline = time.monotonic() + wait_minutes * 60 if wait_minutes else None
 
     def api(path):
         url = f"https://api.github.com/repos/{repository}/{path}"
-        return github_json(url, deadline)
+        return github_json(url, deadline if deadline is not None else time.monotonic() + 60)
 
-    artifact, attempt, job_id = select_artifact(repository, run_id, revision, api)
-    require(receipt["run_attempt"] == attempt and receipt["artifact_id"] == artifact["id"],
-            "Release receipt differs from GitHub's successful attempt or artifact")
+    receipt, run = published_run(repository, revision, release, run_id, api, deadline)
+    run_id = run["id"]
+    artifact, attempt, job_id = select_artifact(run, api)
+    require(receipt["artifact_id"] == artifact["id"], "Release receipt differs from GitHub's artifact")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".vs-import-", dir=output.parent) as tmp:
         archive = Path(tmp) / "artifact.zip"
@@ -190,5 +236,6 @@ if __name__ == "__main__":
     parser.add_argument("--run-id", type=int, help="Optionally require a specific GitHub Actions run")
     parser.add_argument("--revision", required=True, help="Exact Azure checkout commit")
     parser.add_argument("--output", required=True, type=Path, help="New or empty Azure staging directory")
+    parser.add_argument("--wait-minutes", type=int, default=0, help="Minutes to wait for this revision to be published")
     args = parser.parse_args()
-    import_disk(args.repository, args.revision, args.output, run_id=args.run_id)
+    import_disk(args.repository, args.revision, args.output, run_id=args.run_id, wait_minutes=args.wait_minutes)

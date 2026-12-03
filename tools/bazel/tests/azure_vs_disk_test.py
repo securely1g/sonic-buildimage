@@ -16,24 +16,15 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class AzureVsDiskTest(unittest.TestCase):
-    def test_draft_pilot_waits_off_agent_for_its_published_merge_commit(self):
-        """An old or unset publication cannot start the importer; a matching revision opens only the T0 path."""
+    def test_draft_pilot_selects_the_fork_producer_for_its_pr_merge(self):
+        """The PR run must be able to start before GitHub has published its merge commit."""
         pipeline = yaml.safe_load((ROOT / "azure-pipelines.yml").read_text())
-        resource = next(r for r in pipeline["resources"]["repositories"] if r["repository"] == "publishedT0Disk")
-        self.assertEqual((resource["endpoint"], resource["name"], resource["ref"]),
-                         ("sonic-net", "securely1g/sonic-buildimage", "refs/heads/bazel-t0-31303-published"))
         variables = {v["name"]: v for v in pipeline["variables"] if "name" in v}
         pilot = "securely1g/sonic-buildimage"
         source = "${{ if and(eq(variables['Build.Reason'], 'PullRequest'), " \
                  "eq(variables['Build.SourceBranch'], 'refs/pull/31303/merge')) }}"
         self.assertEqual(variables["bazelVsT0Repository"][source]["value"], pilot)
-        gate = variables["bazelVsT0DiskReady"]
-        fork = "${{ if eq(variables.bazelVsT0Repository, 'securely1g/sonic-buildimage') }}"
-        published = "resources.repositories.publishedT0Disk.version"
-        # The explicit nonempty check fails closed even if both revisions are absent.
-        self.assertEqual(gate[fork]["value"],
-                         f"$[ and(ne({published}, ''), eq({published}, variables['Build.SourceVersion'])) ]")
-        self.assertEqual(gate["${{ else }}"]["value"], "true")
+        self.assertEqual(variables["bazelVsT0Repository"]["${{ else }}"]["value"], "none")
         stages = {stage["stage"]: stage for stage in pipeline["stages"] if "stage" in stage}
         self.assertEqual(stages["CacheKeyLint"]["condition"],
                          f"and(eq(variables['Build.Reason'], 'PullRequest'), ne(variables['bazelVsT0Repository'], '{pilot}'))")
@@ -58,13 +49,15 @@ class AzureVsDiskTest(unittest.TestCase):
         entry = next(s for s in pipeline["stages"] if s.get("template") == ".azure-pipelines/bazel-vs-t0.yml")
         pilot = yaml.safe_load((ROOT / entry["template"]).read_text())
         import_stage, = pilot["stages"]
-        self.assertEqual(import_stage["condition"], "and(succeeded(), ne(variables['bazelVsT0Repository'], 'none'), "
-                         "eq(variables['bazelVsT0DiskReady'], 'true'))")
+        self.assertEqual(import_stage["condition"], "and(succeeded(), ne(variables['bazelVsT0Repository'], 'none'))")
         checkout, download, publish = import_stage["jobs"][0]["steps"]
         self.assertEqual(checkout["checkout"], "self")
         self.assertIn("import_vs_disk.py", download["bash"])
         self.assertNotRegex(download["bash"], r"\b(?:make|bazel(?:isk)?\s+build)\b")
         self.assertIn('--revision "$BUILD_SOURCEVERSION"', download["bash"])
+        wait = int(download["bash"].split("--wait-minutes ")[1].split()[0])
+        self.assertGreater(wait, 0)
+        self.assertLess(wait, import_stage["jobs"][0]["timeoutInMinutes"])
         self.assertIn('"$BUILD_ARTIFACTSTAGINGDIRECTORY/target"', download["bash"])
         self.assertEqual((publish["publish"], publish["artifact"]),
                          ("$(Build.ArtifactStagingDirectory)", "sonic-buildimage.vs"))

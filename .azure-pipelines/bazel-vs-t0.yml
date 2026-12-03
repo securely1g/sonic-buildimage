@@ -7,12 +7,12 @@ stages:
 - stage: ImportBazelVS
   displayName: Import the boot-tested VS disk
   dependsOn: []
-  condition: and(succeeded(), ne(variables['bazelVsT0Repository'], 'none'), eq(variables['bazelVsT0DiskReady'], 'true'))
+  condition: and(succeeded(), ne(variables['bazelVsT0Repository'], 'none'))
   jobs:
   - job: import_vs
     pool:
       vmImage: ubuntu-24.04
-    timeoutInMinutes: 220
+    timeoutInMinutes: 360
     steps:
     - checkout: self
       fetchDepth: 1
@@ -20,8 +20,8 @@ stages:
         set -euo pipefail
         python3 tools/bazel/ci/import_vs_disk.py \
           --repository "$PRODUCER_REPOSITORY" --revision "$BUILD_SOURCEVERSION" \
-          --output "$BUILD_ARTIFACTSTAGINGDIRECTORY/target"
-      displayName: Download the GitHub disk and verify its revision and checksum
+          --wait-minutes 330 --output "$BUILD_ARTIFACTSTAGINGDIRECTORY/target"
+      displayName: Wait for the GitHub disk and verify its revision and checksum
       env:
         PRODUCER_REPOSITORY: ${{ parameters.producerRepository }}
     - publish: $(Build.ArtifactStagingDirectory)
