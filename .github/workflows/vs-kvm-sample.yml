@@ -1,0 +1,65 @@
+name: VS runner KVM capability sample
+on:
+  push:
+    branches: [diagnostic/vs-kvm-sample-331]
+    paths: ['.github/workflows/vs-kvm-sample.yml', 'tools/ci/vs_kvm_probe/**']
+permissions:
+  contents: read
+jobs:
+  sample:
+    name: Run a QEMU guest on the VS runner
+    runs-on: [self-hosted, linux, bazel-x64, vs, '256']
+    timeout-minutes: 15
+    steps:
+      - name: Record runner permissions and boot time
+        shell: bash
+        run: |
+          set -eu
+          printf 'Runner %s, boot time %s UTC\n' "$RUNNER_NAME" "$(TZ=UTC uptime -s)"
+          id
+          stat -c 'KVM device %F %A %U:%G' /dev/kvm || true
+          lscpu | grep -E 'Virtualization:|Hypervisor vendor:' || true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: kvm-sample-${{ github.run_id }}-${{ github.run_attempt }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/ci/vs_kvm_probe
+            tools/bazel/ci
+            tools/bazel
+          fetch-depth: 1
+
+      - name: Run the pinned QEMU as the runner user
+        shell: bash
+        working-directory: kvm-sample-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          probe_dir=$(mktemp -d "$RUNNER_TEMP/vs-kvm.XXXXXXXX")
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          base=https://github.com/hermeticbuild/qemu-prebuilt/releases/download/11.0.0.1
+          for kind in bin-linux-amd64-x86_64-softmmu data-linux-amd64; do
+            curl --fail --silent --show-error --location --retry 3 "$base/qemu-system-$kind-11.0.0.1.tar.zst" -o "$probe_dir/$kind.tar.zst"
+          done
+          (cd "$probe_dir" && sha256sum -c - <<'SUMS'
+          b84d359893a0a1d565f368adb8290933ef9c99431acd98cff0fc4c9b35de3d22  bin-linux-amd64-x86_64-softmmu.tar.zst
+          2525218347b647962bed5d0b37d3093e434b8c83e5fd78de910d43bec6154fff  data-linux-amd64.tar.zst
+          SUMS
+          )
+          for archive in "$probe_dir"/*.tar.zst; do tar -xf "$archive" -C "$probe_dir"; done
+          python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu"
+
+      - name: Confirm KVM inside a fresh Bazel action
+        shell: bash
+        working-directory: kvm-sample-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          git sparse-checkout disable
+          export BAZELISK_HOME="$RUNNER_WORKSPACE/vs-cache/bazel/bazelisk"
+          bazel=$(python3 -c 'from tools.bazel.ci.vs_host_base import bazel_binary; print(bazel_binary())')
+          scratch=$(mktemp -d "$RUNNER_TEMP/vs-bazel-kvm.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          "$bazel" --batch --output_base="$scratch/output" build --noshow_progress --verbose_failures \
+            --repository_cache="$RUNNER_WORKSPACE/vs-cache/bazel/repository" \
+            //tools/ci/vs_kvm_probe:probe
+          cat bazel-bin/tools/ci/vs_kvm_probe/kvm-result.txt
