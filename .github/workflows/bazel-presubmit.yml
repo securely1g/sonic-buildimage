@@ -1,0 +1,75 @@
+name: Bazel presubmit
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazel-presubmit-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  presubmit:
+    name: Changed Bazel tests and Go lock (AMD64)
+    runs-on: ubuntu-24.04
+    container:
+      # Component tests invoke native Python and libraries from the Trixie userland.
+      image: debian:trixie-20260918@sha256:9cc080028c43b27d2074d63a5f9caf7166d731494965616c1a6d2827a004585c
+      options: --init
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    env:
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Install Git and Python for checkout and selection
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Test the merge result. Its first parent is the PR event's base SHA.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select checks from the PR diff
+        id: plan
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          needs_bazel=$(tools/bazel/presubmit --needs-bazel --base "$PR_BASE_SHA")
+          echo "bazel=$needs_bazel" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned Bazel submodules
+        if: steps.plan.outputs.bazel == 'true'
+        run: bash tools/bazel/ci/prepare_image_submodules.sh --bazel-only
+
+      - name: Install the tools used by source and helper tests
+        if: steps.plan.outputs.bazel == 'true'
+        run: |
+          apt-get install -y --no-install-recommends \
+            autoconf automake binutils binutils-gold build-essential busybox curl gdb j2cli jq \
+            libarchive-tools libtool libxml2 pigz pkg-config python3-jinja2 python3-yaml \
+            redis-server squashfs-tools tar unzip zstd
+
+      - if: steps.plan.outputs.bazel == 'true'
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-version: 1.29.0
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: buildimage-presubmit-amd64
+          cache-version: "8.5.1"
+
+      - name: Configure Bazel resources and public source mirrors
+        if: steps.plan.outputs.bazel == 'true'
+        run: |
+          python3 -B tools/bazel/ci/resources.py --configure
+          python3 -B tools/bazel/ci/source_mirrors.py --output "$RUNNER_TEMP/presubmit-mirrors.cfg"
+          printf 'common --downloader_config=%s\n' "$RUNNER_TEMP/presubmit-mirrors.cfg" >> .bazelrc.user
+
+      - name: Run the presubmit against the PR base
+        run: /usr/bin/python3 tools/bazel/presubmit --base "$PR_BASE_SHA"
