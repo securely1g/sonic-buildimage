@@ -69,19 +69,20 @@ the root `MODULE.bazel`, the Go ZIP lock or its updater selects
 `tools/bazel/go-lock --check`. When both checks apply, either failure makes
 the command exit nonzero.
 
-To include tests in a downstream package, give their Bazel scope:
+To exercise a downstream consumer, include its label or a package pattern.
+For example, FRR’s upstream suite invokes the packaged `sonic-cfggen`:
 
 ```sh
-tools/bazel/presubmit --universe //src/sonic-bgpcfgd:all
+tools/bazel/presubmit --include //src/sonic-bgpcfgd:upstream_tests
 ```
 
-For a config-engine change this also finds the FRR `upstream_tests` target
-that calls `sonic-cfggen`. For shared Starlark, root Bazel configuration or
-files without a component package, the command checks the entire supplied
-scope. It reports skipped paths and empty selections. A successful run
-covers only the selected checks. Image assembly, other platforms and
-independent workspaces have their own CI. On a cold cache even a package
-test may need to fetch its toolchain.
+`--include //src/sonic-bgpcfgd:all` selects all test rules in that package.
+The query loads the selected packages without traversing the full dependency
+graph. The CLI reports skipped paths and empty selections. For shared Bazel
+configuration and Starlark changes, supply the relevant consumer packages or
+run CI. A successful run covers only the selected checks. Image assembly,
+other platforms and independent workspaces have their own CI. On a cold cache
+even a package test may need to fetch and build its toolchain and dependencies.
 
 ## Opt a container into the Make bridge
 

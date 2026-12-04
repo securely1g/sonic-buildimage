@@ -160,11 +160,19 @@ class PresubmitTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
 
-    def test_explicit_universe_is_used_for_test_discovery(self):
+    def test_explicit_consumer_is_included_in_test_discovery(self):
         self.write("first/input.py", "edited\n")
-        result, calls = self.invoke("--universe", "//second:all", "--list")
+        result, calls = self.invoke("--include", "//second:all", "--include", "//third:third_test", "--list")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any("//second:all" in arg for call in calls for arg in call))
+        query = next(call[-1] for call in calls if call[:2] == ["bazel", "query"])
+        for pattern in ("//first:*", "//second:all", "//third:third_test"):
+            self.assertIn(pattern, query)
+
+    def test_include_can_check_a_consumer_on_a_clean_checkout(self):
+        label = "//second:consumer_test"
+        result, calls = self.invoke("--include", label, QUERY_OUTPUT=label)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(call[:2] == ["bazel", "test"] and label in call for call in calls))
 
     def test_failure_of_either_check_is_reported_and_both_are_attempted(self):
         self.write("first/input.py", "edited\n")

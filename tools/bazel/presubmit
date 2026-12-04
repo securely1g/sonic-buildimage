@@ -39,7 +39,7 @@ def package_for(path):
     return None
 
 
-def select_checks(paths, universe):
+def select_checks(paths, include):
     excluded = set()
     ignore = Path(".bazelignore")
     if ignore.exists():
@@ -48,7 +48,6 @@ def select_checks(paths, universe):
     packages = set()
     go_lock = False
     broad = False
-    unowned = False
     for path in sorted(paths):
         # The root go_deps.from_file reads go.bazel.work from the gNMI gitlink.
         if path in {Path("src/sonic-gnmi"), Path("tools/bazel/go-lock"),
@@ -61,7 +60,6 @@ def select_checks(paths, universe):
             print(f"Outside the root Bazel workspace (.bazelignore): {path}")
             continue
         if path.is_dir() and not path.is_symlink():
-            unowned = True
             print(f"Submodule change outside package test selection: {path}")
             continue
         if path.suffix == ".bzl" or str(path) in {
@@ -72,28 +70,21 @@ def select_checks(paths, universe):
         if package:
             packages.add(package)
         else:
-            unowned = True
             print(f"No component Bazel package for {path}")
 
-    if broad and not universe:
-        print("Shared Bazel definition changed. Use --universe to check consumer tests or run CI.")
-    selection = " + ".join(query_word(package) for package in sorted(packages))
-    if universe:
-        universe = query_word(universe)
-        if broad or unowned:
-            selection = f"{selection} + {universe}" if selection else universe
-        elif selection:
-            scope = f"(({selection}) + {universe})"
-            selection = f"{scope} intersect rdeps({scope}, ({selection}))"
+    if broad and not include:
+        print("Shared Bazel definition changed. Use --include for consumer tests or run CI.")
+    packages.update(include)
+    selection = " + ".join(query_word(pattern) for pattern in sorted(packages))
     return selection, go_lock
 
 
 def check(args):
     paths = changed_paths(args.base)
-    if not paths:
+    if not paths and not args.include:
         print("No changed files.")
         return 0
-    selection, go_lock = select_checks(paths, args.universe)
+    selection, go_lock = select_checks(paths, args.include)
     bazel = os.environ.get("BAZEL", "bazel")
     failed = False
     if selection:
@@ -128,8 +119,8 @@ def main():
     parser.add_argument("--base", default="origin/master",
                         help="compare the working tree to HEAD's merge base with REF (default: origin/master)")
     parser.add_argument("--list", action="store_true", help="resolve and print checks without running them")
-    parser.add_argument("--universe", metavar="TARGET_PATTERN",
-                        help="also find reverse-dependent tests in this Bazel scope, e.g. //src/sonic-bgpcfgd:all")
+    parser.add_argument("--include", metavar="TARGET_PATTERN", action="append", default=[],
+                        help="also select tests matching this Bazel label or package pattern (repeatable)")
     args = parser.parse_args()
     try:
         root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n")
