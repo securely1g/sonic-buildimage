@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Run package tests and the buildimage Go ZIP lock check selected by a Git diff."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+def git_paths(*args):
+    output = subprocess.check_output(["git", *args])
+    return {Path(os.fsdecode(name)) for name in output.split(b"\0") if name}
+
+
+def changed_paths(base):
+    ancestor = subprocess.check_output(["git", "merge-base", "HEAD", base], text=True).strip()
+    # Report both sides of a rename. A deleted source can affect its old package.
+    tracked = git_paths("diff", "--no-renames", "--ignore-submodules=none", "--name-only",
+                        "-z", ancestor, "--")
+    return tracked | git_paths("ls-files", "--others", "--exclude-standard", "-z")
+
+
+def query_word(pattern):
+    # Bazel query accepts single- and double-quoted target patterns.
+    for quote in ('"', "'"):
+        if quote not in pattern:
+            return f"{quote}{pattern}{quote}"
+    raise ValueError(f"Cannot quote Bazel target pattern {pattern!r}")
+
+
+def package_for(path):
+    for directory in path.parents:
+        if directory == Path("."):
+            break
+        if any((directory / name).is_file() for name in ("BUILD.bazel", "BUILD")):
+            return f"//{directory}:*"
+    return None
+
+
+def select_checks(paths, universe):
+    excluded = set()
+    ignore = Path(".bazelignore")
+    if ignore.exists():
+        excluded.update(Path(line.strip()) for line in ignore.read_text().splitlines()
+                        if line.strip() and not line.lstrip().startswith("#"))
+    packages = set()
+    go_lock = False
+    broad = False
+    unowned = False
+    for path in sorted(paths):
+        # The root go_deps.from_file reads go.bazel.work from the gNMI gitlink.
+        if path in {Path("src/sonic-gnmi"), Path("tools/bazel/go-lock"),
+                    Path("tools/bazel/go/go.zip.sums.json"), Path("tools/bazel/go/BUILD.bazel")}:
+            go_lock = True
+            continue
+        if path == Path("MODULE.bazel"):
+            go_lock = True
+        if path in excluded or not excluded.isdisjoint(path.parents):
+            print(f"Outside the root Bazel workspace (.bazelignore): {path}")
+            continue
+        if path.is_dir() and not path.is_symlink():
+            unowned = True
+            print(f"Submodule change outside package test selection: {path}")
+            continue
+        if path.suffix == ".bzl" or str(path) in {
+            "BUILD", "BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelignore", ".bazelversion",
+        } or path.suffix == ".bazelrc":
+            broad = True
+        package = package_for(path)
+        if package:
+            packages.add(package)
+        else:
+            unowned = True
+            print(f"No component Bazel package for {path}")
+
+    if broad and not universe:
+        print("Shared Bazel definition changed. Use --universe to check consumer tests or run CI.")
+    selection = " + ".join(query_word(package) for package in sorted(packages))
+    if universe:
+        universe = query_word(universe)
+        if broad or unowned:
+            selection = f"{selection} + {universe}" if selection else universe
+        elif selection:
+            scope = f"(({selection}) + {universe})"
+            selection = f"{scope} intersect rdeps({scope}, ({selection}))"
+    return selection, go_lock
+
+
+def check(args):
+    paths = changed_paths(args.base)
+    if not paths:
+        print("No changed files.")
+        return 0
+    selection, go_lock = select_checks(paths, args.universe)
+    bazel = os.environ.get("BAZEL", "bazel")
+    failed = False
+    if selection:
+        # Query the entire package so a missing srcs entry cannot hide a new file.
+        query = f"kind('.*_test rule', {selection})"
+        try:
+            labels = subprocess.check_output([bazel, "query", "--output=label", query],
+                                             text=True).splitlines()
+            if labels:
+                command = [bazel, "test", "--keep_going", "--test_output=errors", *sorted(set(labels))]
+                print(shlex.join(command), flush=True)
+                if not args.list:
+                    failed = subprocess.run(command).returncode != 0
+            else:
+                print("No Bazel tests in the selected packages or query scope.")
+        except (subprocess.CalledProcessError, OSError) as error:
+            print(f"Bazel test discovery or execution failed: {error}", file=sys.stderr)
+            failed = True
+
+    if go_lock:
+        command = ["tools/bazel/go-lock", "--check"]
+        print(shlex.join(command), flush=True)
+        if not args.list and subprocess.run(command).returncode:
+            failed = True
+    if not selection and not go_lock:
+        print("No lightweight checks selected.")
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="origin/master",
+                        help="compare the working tree to HEAD's merge base with REF (default: origin/master)")
+    parser.add_argument("--list", action="store_true", help="resolve and print checks without running them")
+    parser.add_argument("--universe", metavar="TARGET_PATTERN",
+                        help="also find reverse-dependent tests in this Bazel scope, e.g. //src/sonic-bgpcfgd:all")
+    args = parser.parse_args()
+    try:
+        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n")
+        if os.sep in os.environ.get("BAZEL", ""):
+            os.environ["BAZEL"] = os.path.abspath(os.environ["BAZEL"])
+        os.chdir(root)
+        return check(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Presubmit failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
