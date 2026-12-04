@@ -7,12 +7,8 @@ permissions:
   contents: read
 jobs:
   sample:
-    name: VS KVM sample ${{ matrix.slot }}
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    runs-on: [self-hosted, linux, bazel-x64, vs]
+    name: Compare ordinary, sudo and KVM-group QEMU on the original VS runner
+    runs-on: [self-hosted, linux, bazel-x64, vs, '256']
     timeout-minutes: 15
     steps:
       - name: Record runner permissions and boot time
@@ -52,24 +48,18 @@ jobs:
           SUMS
           )
           for archive in "$probe_dir"/*.tar.zst; do tar -xf "$archive" -C "$probe_dir"; done
-          python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu"
+          probe=(python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu")
+          for mode in ordinary sudo kvm-group; do
+            echo "::group::$mode"
+            if "${probe[@]}" "$mode"; then
+              verdict=passed
+            else
+              verdict=failed
+            fi
+            echo "QEMU_KVM_PROBE mode=$mode result=$verdict"
+            echo "$mode $verdict" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+            if [[ "$mode" == sudo ]]; then sudo_result=$verdict; fi
+          done
+          [[ "$sudo_result" == passed ]]
 
-      - name: Confirm KVM inside a fresh Bazel action
-        shell: bash
-        working-directory: kvm-sample-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          git sparse-checkout disable
-          export BAZELISK_HOME="$RUNNER_WORKSPACE/vs-cache/bazel/bazelisk"
-          if ! bazel=$(python3 -c 'from tools.bazel.ci.vs_host_base import bazel_binary; print(bazel_binary())' 2>/dev/null); then
-            bazel="$RUNNER_TEMP/bazel-8.5.1-kvm-$GITHUB_RUN_ID"
-            curl --fail --silent --show-error --location --retry 2 https://releases.bazel.build/8.5.1/release/bazel-8.5.1-linux-x86_64 -o "$bazel"
-            printf '%s  %s\n' 61d89402f0368e64b6c827be5de79d8e65382e8124c3cbb97325611a1851392e "$bazel" | sha256sum -c -
-            chmod u+x "$bazel"
-          fi
-          scratch=$(mktemp -d "$RUNNER_TEMP/vs-bazel-kvm.XXXXXXXX")
-          trap 'rm -rf -- "$scratch"' EXIT
-          "$bazel" --batch --output_base="$scratch/output" build --noshow_progress --verbose_failures \
-            --repository_cache="$RUNNER_WORKSPACE/vs-cache/bazel/repository" \
-            //tools/ci/vs_kvm_probe:probe
-          cat bazel-bin/tools/ci/vs_kvm_probe/kvm-result.txt

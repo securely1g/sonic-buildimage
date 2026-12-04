@@ -13,8 +13,14 @@ except FileNotFoundError:
     print("KVM device missing", flush=True)
 commands = ("qmp_capabilities", "cont", "query-status", "query-kvm", "stop", "quit")
 request = "".join(json.dumps({"execute": c, "id": c}) + "\n" for c in commands)
+mode = sys.argv[3] if len(sys.argv) == 4 else "ordinary"
+prefix = {
+    "ordinary": [],
+    "sudo": ["/usr/bin/sudo", "-n", "--"],
+    "kvm-group": ["/usr/bin/sudo", "-n", "-u", "#" + str(os.getuid()), "-g", "kvm", "--"],
+}[mode]
 result = subprocess.run(
-    [qemu, "-L", firmware, "-machine", "q35,smm=on,accel=kvm",
+    [*prefix, qemu, "-L", firmware, "-machine", "q35,smm=on,accel=kvm",
      "-cpu", "qemu64,+ssse3", "-m", "128", "-nodefaults", "-display", "none",
      "-S", "-qmp", "stdio"], input=request, capture_output=True, text=True, timeout=30,
 )
