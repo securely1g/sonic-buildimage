@@ -7,8 +7,12 @@ permissions:
   contents: read
 jobs:
   sample:
-    name: Compare ordinary, sudo and KVM-group QEMU on the original VS runner
-    runs-on: [self-hosted, linux, bazel-x64, vs, '256']
+    name: VS KVM sample ${{ matrix.slot }}
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: [self-hosted, linux, bazel-x64, vs]
     timeout-minutes: 15
     steps:
       - name: Record runner permissions and boot time
@@ -25,10 +29,7 @@ jobs:
         with:
           path: kvm-sample-${{ github.run_id }}-${{ github.run_attempt }}
           persist-credentials: false
-          sparse-checkout: |
-            tools/ci/vs_kvm_probe
-            tools/bazel/ci
-            tools/bazel
+          sparse-checkout: tools/ci/vs_kvm_probe
           fetch-depth: 1
 
       - name: Run the pinned QEMU as the runner user
@@ -48,18 +49,29 @@ jobs:
           SUMS
           )
           for archive in "$probe_dir"/*.tar.zst; do tar -xf "$archive" -C "$probe_dir"; done
-          probe=(python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu")
-          for mode in ordinary sudo kvm-group; do
-            echo "::group::$mode"
-            if "${probe[@]}" "$mode"; then
-              verdict=passed
-            else
-              verdict=failed
-            fi
-            echo "QEMU_KVM_PROBE mode=$mode result=$verdict"
-            echo "$mode $verdict" >> "$GITHUB_STEP_SUMMARY"
-            echo "::endgroup::"
-            if [[ "$mode" == sudo ]]; then sudo_result=$verdict; fi
-          done
-          [[ "$sudo_result" == passed ]]
-
+          groups=()
+          if [[ -c /dev/kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
+            kvm_gid=$(stat -c '%g' /dev/kvm)
+            groups=(/usr/bin/sudo -n -- /usr/bin/setpriv
+              --reuid="$(id -u)" --regid="$(id -g)" --groups="$(id -G | tr ' ' ','),$kvm_gid"
+              --no-new-privs --)
+          fi
+          "${groups[@]}" /usr/bin/id
+          "${groups[@]}" /usr/bin/python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu"
+          cp tools/ci/vs_kvm_probe/{sandbox.bzl,probe.py} "$probe_dir/"
+          cp tools/ci/vs_kvm_probe/sandbox.BUILD "$probe_dir/BUILD.bazel"
+          printf '%s\n' 'module(name = "vs_runner_probe")' > "$probe_dir/MODULE.bazel"
+          cd "$probe_dir"
+          bazel_sha=61d89402f0368e64b6c827be5de79d8e65382e8124c3cbb97325611a1851392e
+          cached="$RUNNER_WORKSPACE/vs-cache/bazel/bazelisk/downloads/sha256/$bazel_sha/bin/bazel"
+          if [[ -x "$cached" ]]; then
+            bazel=$cached
+          else
+            bazel="$probe_dir/bazel"
+            curl --fail --silent --show-error --location --retry 2 https://releases.bazel.build/8.5.1/release/bazel-8.5.1-linux-x86_64 -o "$bazel"
+            chmod u+x "$bazel"
+          fi
+          printf '%s  %s\n' "$bazel_sha" "$bazel" | sha256sum --check -
+          "${groups[@]}" "$bazel" --batch --output_user_root="$probe_dir/out" build \
+            --incompatible_autoload_externally= --noshow_progress --verbose_failures //:probe
+          cat bazel-bin/result.txt
