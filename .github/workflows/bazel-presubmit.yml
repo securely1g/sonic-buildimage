@@ -14,10 +14,22 @@ jobs:
   presubmit:
     name: Changed Bazel tests and Go lock (AMD64)
     runs-on: ubuntu-24.04
+    container:
+      # Component tests invoke native Python and libraries from the Trixie userland.
+      image: debian:trixie-20260918@sha256:9cc080028c43b27d2074d63a5f9caf7166d731494965616c1a6d2827a004585c
+      options: --init
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     env:
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
+      - name: Install Git and Python for checkout and selection
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git python3
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Test the merge result. Its first parent is the PR event's base SHA.
@@ -27,12 +39,21 @@ jobs:
       - name: Select checks from the PR diff
         id: plan
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           needs_bazel=$(tools/bazel/presubmit --needs-bazel --base "$PR_BASE_SHA")
           echo "bazel=$needs_bazel" >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned Bazel submodules
         if: steps.plan.outputs.bazel == 'true'
         run: bash tools/bazel/ci/prepare_image_submodules.sh --bazel-only
+
+      - name: Install the tools used by source and helper tests
+        if: steps.plan.outputs.bazel == 'true'
+        run: |
+          apt-get install -y --no-install-recommends \
+            autoconf automake binutils binutils-gold build-essential busybox curl gdb j2cli jq \
+            libarchive-tools libtool libxml2 pigz pkg-config python3-jinja2 python3-yaml \
+            redis-server squashfs-tools tar unzip zstd
 
       - if: steps.plan.outputs.bazel == 'true'
         uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
@@ -42,14 +63,6 @@ jobs:
           repository-cache: true
           disk-cache: buildimage-presubmit-amd64
           cache-version: "8.5.1"
-
-      - name: Install the tools used by source and helper tests
-        if: steps.plan.outputs.bazel == 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            busybox gdb j2cli jq libarchive-tools pigz python3-jinja2 python3-yaml \
-            redis-server squashfs-tools zstd
 
       - name: Configure Bazel resources and public source mirrors
         if: steps.plan.outputs.bazel == 'true'

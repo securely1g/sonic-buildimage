@@ -127,8 +127,12 @@ def check(args):
         command = [sys.executable, "-B", "-m", "unittest", "discover",
                    "-s", str(HELPER_TESTS), "-p", glob.escape(path.name)]
         print(shlex.join(command), flush=True)
-        if not args.list and subprocess.run(command).returncode:
-            failed = True
+        if not args.list:
+            # Helper suites import checkout-local tools, including under Python safe-path mode.
+            python_path = [os.getcwd(), *filter(None, [os.environ.get("PYTHONPATH")])]
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(python_path)}
+            if subprocess.run(command, env=env).returncode:
+                failed = True
 
     if query:
         try:

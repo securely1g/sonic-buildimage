@@ -48,7 +48,8 @@ The shared `docker.mk` recipe owns the Bazel `build` and `cquery` calls.
 
 On pull requests, the **Changed Bazel tests and Go lock (AMD64)** GitHub Actions
 job runs this CLI on the proposed merge commit against the event's base SHA.
-It runs on a GitHub-hosted AMD64 runner independently of the VS installer gate.
+It runs in the pinned Debian Trixie container on a GitHub-hosted AMD64 runner,
+independently of the VS installer gate.
 When the diff selects no checks, the job reports that outcome and skips Bazel
 setup and submodule downloads.
 

@@ -426,12 +426,15 @@ class MigratedCleanupTest(unittest.TestCase):
 
 
 class MigratedWorkflowCleanupTest(unittest.TestCase):
-    def test_every_bazel_job_container_verifies_private_startup_after_cache_setup(self):
+    def test_stateful_bazel_job_containers_verify_private_startup_after_cache_setup(self):
         covered = set()
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             for name, job in yaml.safe_load(path.read_text()).get("jobs", {}).items():
                 steps = job.get("steps", [])
                 setup = [i for i, step in enumerate(steps) if "setup-bazel@" in step.get("uses", "")]
+                # GitHub disposes of the hosted VM and all its job containers.
+                if job.get("runs-on") == "ubuntu-24.04":
+                    continue
                 if "container" not in job or not setup:
                     continue
                 with self.subTest(workflow=path.name, job=name):
