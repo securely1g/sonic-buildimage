@@ -7,12 +7,8 @@ permissions:
   contents: read
 jobs:
   sample:
-    name: VS KVM sample ${{ matrix.slot }}
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    runs-on: [self-hosted, linux, bazel-x64, vs]
+    name: KVM from the disk producer on the original VS runner
+    runs-on: [self-hosted, linux, bazel-x64, vs, '256']
     timeout-minutes: 15
     steps:
       - name: Record runner permissions and boot time
@@ -49,15 +45,8 @@ jobs:
           SUMS
           )
           for archive in "$probe_dir"/*.tar.zst; do tar -xf "$archive" -C "$probe_dir"; done
-          groups=()
-          if [[ -c /dev/kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
-            kvm_gid=$(stat -c '%g' /dev/kvm)
-            groups=(/usr/bin/sudo -n -- /usr/bin/setpriv
-              --reuid="$(id -u)" --regid="$(id -g)" --groups="$(id -G | tr ' ' ','),$kvm_gid"
-              --no-new-privs --)
-          fi
-          "${groups[@]}" /usr/bin/id
-          "${groups[@]}" /usr/bin/python3 tools/ci/vs_kvm_probe/probe.py "$probe_dir/bin/qemu-system-x86_64" "$probe_dir/share/qemu"
+          runner="$PWD/tools/ci/vs_kvm_probe/runner.py"
+          /usr/bin/python3 -I "$runner" /usr/bin/id
           cp tools/ci/vs_kvm_probe/{sandbox.bzl,probe.py} "$probe_dir/"
           cp tools/ci/vs_kvm_probe/sandbox.BUILD "$probe_dir/BUILD.bazel"
           printf '%s\n' 'module(name = "vs_runner_probe")' > "$probe_dir/MODULE.bazel"
@@ -72,6 +61,6 @@ jobs:
             chmod u+x "$bazel"
           fi
           printf '%s  %s\n' "$bazel_sha" "$bazel" | sha256sum --check -
-          "${groups[@]}" "$bazel" --batch --output_user_root="$probe_dir/out" build \
+          /usr/bin/python3 -I "$runner" "$bazel" --batch --output_user_root="$probe_dir/out" build \
             --incompatible_autoload_externally= --noshow_progress --verbose_failures //:probe
           cat bazel-bin/result.txt
