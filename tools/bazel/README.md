@@ -46,12 +46,19 @@ The shared `docker.mk` recipe owns the Bazel `build` and `cquery` calls.
 
 ## Check a change before pushing
 
+On pull requests, the **Changed Bazel tests and Go lock (AMD64)** GitHub Actions
+job runs this CLI on the proposed merge commit against the event's base SHA.
+It runs on a GitHub-hosted AMD64 runner independently of the VS installer gate.
+When the diff selects no checks, the job reports that outcome and skips Bazel
+setup and submodule downloads.
+
 From a checkout with the Bazel submodules prepared, run:
 
 ```sh
 tools/bazel/presubmit --list                 # Show the selected tests and lock check
 tools/bazel/presubmit                        # Run them
 tools/bazel/presubmit --base HEAD            # Check local changes against HEAD
+tools/bazel/presubmit --needs-bazel          # Print true/false without starting Bazel
 ```
 
 The default is the Git merge base of `HEAD` and `origin/master`. The command
@@ -68,6 +75,12 @@ to include the new file in `_MODULES`. Changing the `src/sonic-gnmi` gitlink,
 the root `MODULE.bazel`, the Go ZIP lock or its updater selects
 `tools/bazel/go-lock --check`. When both checks apply, either failure makes
 the command exit nonzero.
+
+For a changed top-level Python helper test under `tools/bazel/tests/`, the CLI
+runs that unittest and checks for Bazel tests that declare the changed file
+in `srcs`. Automatic selection omits manual tests and the VS acceptance test
+that builds `sonic-vs.bin`. Explicit `--include` patterns can select those
+tests when running locally.
 
 To exercise a downstream consumer, include its label or a package pattern.
 For example, FRR’s upstream suite invokes the packaged `sonic-cfggen`:

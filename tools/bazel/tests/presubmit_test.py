@@ -51,6 +51,8 @@ class PresubmitTest(unittest.TestCase):
         for tool in (self.bazel, lock):
             tool.write_text(f"#!{sys.executable}\n" + RECORDER)
             tool.chmod(0o755)
+        self.write("tools/bazel/tests/BUILD.bazel")
+        self.write("tools/bazel/image/vs/BUILD.bazel")
         self.write("BUILD.bazel")
         self.write(".bazelignore", "ignored\n")
         self.write("ignored/BUILD.bazel")
@@ -137,9 +139,13 @@ class PresubmitTest(unittest.TestCase):
     def test_unowned_and_ignored_changes_do_not_invoke_tools(self):
         self.write("doc/notes.md")
         self.write("ignored/source.py")
-        result, calls = self.invoke()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [])
+        for args in ([], ["--needs-bazel"]):
+            with self.subTest(args=args):
+                result, calls = self.invoke(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [])
+                if args:
+                    self.assertEqual(result.stdout, "false\n")
 
     def test_empty_graph_skips_tests_and_list_only_displays_go_lock(self):
         self.write("first/input.py", "edited\n")
@@ -156,9 +162,11 @@ class PresubmitTest(unittest.TestCase):
 
     def test_unavailable_base_fails_before_running_checks(self):
         self.write("first/input.py", "edited\n")
-        result, calls = self.invoke("--base", "missing-base")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, [])
+        for args in ([], ["--needs-bazel"]):
+            with self.subTest(args=args):
+                result, calls = self.invoke("--base", "missing-base", *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
 
     def test_explicit_consumer_is_included_in_test_discovery(self):
         self.write("first/input.py", "edited\n")
@@ -173,6 +181,55 @@ class PresubmitTest(unittest.TestCase):
         result, calls = self.invoke("--include", label, QUERY_OUTPUT=label)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(call[:2] == ["bazel", "test"] and label in call for call in calls))
+
+    def test_host_suite_runs_without_a_bazel_target_and_propagates_failure(self):
+        self.write("tools/bazel/tests/probe_test.py", """import os
+import unittest
+
+class Probe(unittest.TestCase):
+    def test_probe(self):
+        self.assertFalse(os.environ.get("PROBE_SHOULD_FAIL"))
+""")
+        result, calls = self.invoke("--list", PROBE_SHOULD_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("probe_test.py", result.stdout)
+        query = next(call[-1] for call in calls if call[:2] == ["bazel", "query"])
+        self.assertIn("attr(", query)
+        self.assertIn("srcs", query)
+        self.assertIn("probe_test", query)
+        owner = "//tools/bazel/tests:differently_named_test"
+        result, calls = self.invoke(QUERY_OUTPUT=owner)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(call[:2] == ["bazel", "test"] and owner in call for call in calls))
+        result, calls = self.invoke(PROBE_SHOULD_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("test_probe", result.stderr + result.stdout)
+        self.assertFalse(any(call[:2] == ["bazel", "test"] for call in calls))
+
+    def test_vs_package_selection_excludes_real_installer_acceptance(self):
+        self.write("tools/bazel/image/vs/dpkg_state.py")
+        result, calls = self.invoke("--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        query = next(call[-1] for call in calls if call[:2] == ["bazel", "query"])
+        self.assertIn("//tools/bazel/image/vs:*", query)
+        self.assertIn("except", query)
+        self.assertIn("//tools/bazel/image/vs:sonic_vs_test", query)
+        self.assertIn("manual", query)
+
+    def test_needs_bazel_only_prints_plan_without_running_checks(self):
+        def assert_plan(expected, *args):
+            result, calls = self.invoke("--needs-bazel", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected + "\n")
+            self.assertEqual(calls, [])
+
+        assert_plan("false")
+        assert_plan("true", "--include", "//second:consumer_test")
+        self.write("tools/bazel/go/go.zip.sums.json", "{}\n")
+        assert_plan("true")
+        (self.root / "tools/bazel/go/go.zip.sums.json").unlink()
+        self.write("first/input.py", "edited\n")
+        assert_plan("true")
 
     def test_failure_of_either_check_is_reported_and_both_are_attempted(self):
         self.write("first/input.py", "edited\n")

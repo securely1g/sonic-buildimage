@@ -2,8 +2,10 @@
 """Run package tests and the buildimage Go ZIP lock check selected by a Git diff."""
 
 import argparse
+import glob
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -39,6 +41,31 @@ def package_for(path):
     return None
 
 
+HELPER_TESTS = Path("tools/bazel/tests")
+
+
+def test_query(packages, helper_sources, include):
+    # Scope the shared helper package by source to avoid selecting unrelated image tests.
+    owners = [query_word(pattern) for pattern in sorted(packages)]
+    if helper_sources and "//tools/bazel/tests:*" not in packages:
+        names = "|".join(re.escape(path.name) for path in sorted(helper_sources))
+        srcs = query_word(rf"//tools/bazel/tests:({names})(,|\])")
+        owners.append(f"attr('srcs', {srcs}, //tools/bazel/tests:*)")
+
+    expressions = []
+    if owners:
+        selected = " + ".join(owners)
+        automatic = r"$tests except attr('tags', '(\[|, )manual(, |\])', $tests)"
+        if "//tools/bazel/image/vs:*" in packages:
+            # This acceptance test builds the full installer as a data dependency.
+            automatic += " except //tools/bazel/image/vs:sonic_vs_test"
+        expressions.append(f"(let tests = kind('.*_test rule', {selected}) in {automatic})")
+    if include:
+        requested = " + ".join(query_word(pattern) for pattern in sorted(set(include)))
+        expressions.append(f"kind('.*_test rule', {requested})")
+    return " + ".join(expressions)
+
+
 def select_checks(paths, include):
     excluded = set()
     ignore = Path(".bazelignore")
@@ -47,6 +74,7 @@ def select_checks(paths, include):
                         if line.strip() and not line.lstrip().startswith("#"))
     packages = set()
     go_lock = False
+    helper_sources = set()
     broad = False
     for path in sorted(paths):
         # The root go_deps.from_file reads go.bazel.work from the gNMI gitlink.
@@ -57,47 +85,60 @@ def select_checks(paths, include):
         if path == Path("MODULE.bazel"):
             go_lock = True
         if path in excluded or not excluded.isdisjoint(path.parents):
-            print(f"Outside the root Bazel workspace (.bazelignore): {path}")
+            print(f"Outside the root Bazel workspace (.bazelignore): {path}", file=sys.stderr)
             continue
         if path.is_dir() and not path.is_symlink():
-            print(f"Submodule change outside package test selection: {path}")
+            print(f"Submodule change outside package test selection: {path}", file=sys.stderr)
             continue
         if path.suffix == ".bzl" or str(path) in {
             "BUILD", "BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelignore", ".bazelversion",
         } or path.suffix == ".bazelrc":
             broad = True
+        if path == Path("tools/bazel/presubmit"):
+            helper_sources.add(HELPER_TESTS / "presubmit_test.py")
+            continue
+        if path.parent == HELPER_TESTS and path.name.endswith("_test.py"):
+            helper_sources.add(path)
+            continue
         package = package_for(path)
         if package:
             packages.add(package)
         else:
-            print(f"No component Bazel package for {path}")
+            print(f"No component Bazel package for {path}", file=sys.stderr)
 
     if broad and not include:
-        print("Shared Bazel definition changed. Use --include for consumer tests or run CI.")
-    packages.update(include)
-    selection = " + ".join(query_word(pattern) for pattern in sorted(packages))
-    return selection, go_lock
+        print("Shared Bazel definition changed. Use --include for consumer tests or run CI.", file=sys.stderr)
+    query = test_query(packages, helper_sources, include)
+    return query, go_lock, sorted(path for path in helper_sources if path.is_file())
 
 
 def check(args):
     paths = changed_paths(args.base)
+    query, go_lock, helper_tests = select_checks(paths, args.include)
+    if args.needs_bazel:
+        print("true" if query or go_lock else "false")
+        return 0
     if not paths and not args.include:
         print("No changed files.")
         return 0
-    selection, go_lock = select_checks(paths, args.include)
     bazel = os.environ.get("BAZEL", "bazel")
     failed = False
-    if selection:
-        # Query the entire package so a missing srcs entry cannot hide a new file.
-        query = f"kind('.*_test rule', {selection})"
+    for path in helper_tests:
+        command = [sys.executable, "-B", "-m", "unittest", "discover",
+                   "-s", str(HELPER_TESTS), "-p", glob.escape(path.name)]
+        print(shlex.join(command), flush=True)
+        if not args.list and subprocess.run(command).returncode:
+            failed = True
+
+    if query:
         try:
             labels = subprocess.check_output([bazel, "query", "--output=label", query],
                                              text=True).splitlines()
             if labels:
                 command = [bazel, "test", "--keep_going", "--test_output=errors", *sorted(set(labels))]
                 print(shlex.join(command), flush=True)
-                if not args.list:
-                    failed = subprocess.run(command).returncode != 0
+                if not args.list and subprocess.run(command).returncode:
+                    failed = True
             else:
                 print("No Bazel tests in the selected packages or query scope.")
         except (subprocess.CalledProcessError, OSError) as error:
@@ -109,7 +150,7 @@ def check(args):
         print(shlex.join(command), flush=True)
         if not args.list and subprocess.run(command).returncode:
             failed = True
-    if not selection and not go_lock:
+    if not query and not go_lock and not helper_tests:
         print("No lightweight checks selected.")
     return int(failed)
 
@@ -118,7 +159,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="origin/master",
                         help="compare the working tree to HEAD's merge base with REF (default: origin/master)")
-    parser.add_argument("--list", action="store_true", help="resolve and print checks without running them")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="resolve and print checks without running them")
+    mode.add_argument("--needs-bazel", action="store_true",
+                      help="print whether discovery or the Go check needs Bazel, without running it")
     parser.add_argument("--include", metavar="TARGET_PATTERN", action="append", default=[],
                         help="also select tests matching this Bazel label or package pattern (repeatable)")
     args = parser.parse_args()
