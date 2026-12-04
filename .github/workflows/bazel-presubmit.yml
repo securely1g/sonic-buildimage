@@ -43,6 +43,14 @@ jobs:
           disk-cache: buildimage-presubmit-amd64
           cache-version: "8.5.1"
 
+      - name: Install the tools used by source and helper tests
+        if: steps.plan.outputs.bazel == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            busybox gdb j2cli jq libarchive-tools pigz python3-jinja2 python3-yaml \
+            redis-server squashfs-tools zstd
+
       - name: Configure Bazel resources and public source mirrors
         if: steps.plan.outputs.bazel == 'true'
         run: |
@@ -51,4 +59,4 @@ jobs:
           printf 'common --downloader_config=%s\n' "$RUNNER_TEMP/presubmit-mirrors.cfg" >> .bazelrc.user
 
       - name: Run the presubmit against the PR base
-        run: tools/bazel/presubmit --base "$PR_BASE_SHA"
+        run: /usr/bin/python3 tools/bazel/presubmit --base "$PR_BASE_SHA"
