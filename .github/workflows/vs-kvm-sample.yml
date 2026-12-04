@@ -7,8 +7,12 @@ permissions:
   contents: read
 jobs:
   sample:
-    name: Run a QEMU guest on the VS runner
-    runs-on: [self-hosted, linux, bazel-x64, vs, '256']
+    name: VS KVM sample ${{ matrix.slot }}
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: [self-hosted, linux, bazel-x64, vs]
     timeout-minutes: 15
     steps:
       - name: Record runner permissions and boot time
@@ -17,6 +21,7 @@ jobs:
           set -eu
           printf 'Runner %s, boot time %s UTC\n' "$RUNNER_NAME" "$(TZ=UTC uptime -s)"
           id
+          id "$(id -un)"
           stat -c 'KVM device %F %A %U:%G' /dev/kvm || true
           lscpu | grep -E 'Virtualization:|Hypervisor vendor:' || true
 
@@ -56,7 +61,12 @@ jobs:
           set -euo pipefail
           git sparse-checkout disable
           export BAZELISK_HOME="$RUNNER_WORKSPACE/vs-cache/bazel/bazelisk"
-          bazel=$(python3 -c 'from tools.bazel.ci.vs_host_base import bazel_binary; print(bazel_binary())')
+          if ! bazel=$(python3 -c 'from tools.bazel.ci.vs_host_base import bazel_binary; print(bazel_binary())' 2>/dev/null); then
+            bazel="$RUNNER_TEMP/bazel-8.5.1-kvm-$GITHUB_RUN_ID"
+            curl --fail --silent --show-error --location --retry 2 https://releases.bazel.build/8.5.1/release/bazel-8.5.1-linux-x86_64 -o "$bazel"
+            printf '%s  %s\n' 61d89402f0368e64b6c827be5de79d8e65382e8124c3cbb97325611a1851392e "$bazel" | sha256sum -c -
+            chmod u+x "$bazel"
+          fi
           scratch=$(mktemp -d "$RUNNER_TEMP/vs-bazel-kvm.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           "$bazel" --batch --output_base="$scratch/output" build --noshow_progress --verbose_failures \
