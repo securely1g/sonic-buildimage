@@ -1,5 +1,6 @@
 """Run the real image-verification workflow shell against recording commands."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import unittest
 
 import yaml
 
+from tools.bazel.ci import import_vs_disk
 from tools.bazel.ci.vs_probe_policy import FAMILIES
 from tools.bazel.ci.vs_standalone_probes import STANDALONE_IMAGES
 
@@ -20,6 +22,168 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class VerificationWorkflowTest(unittest.TestCase):
+    def test_raw_image_uploads_match_the_importer_contract(self):
+        """Each Azure product must resolve to one raw upload made by its verified producer."""
+        workflow = yaml.safe_load((ROOT / import_vs_disk.WORKFLOW).read_text())
+        self.assertIn(f"format('{import_vs_disk.PR_RUN_TITLE}', github.event.pull_request.number, github.sha)",
+                      workflow["run-name"])
+        jobs = workflow["jobs"]
+        publisher = jobs["publish-t0-disk"]
+        self.assertEqual(publisher["name"], import_vs_disk.SUITE_PUBLISH_JOB)
+        self.assertCountEqual(publisher["needs"], ("vs_container", "vpp_test_disk", "archive_acceptance"))
+        for owner in publisher["needs"]:
+            self.assertIn(f"needs.{owner}.result == 'success'", publisher["if"])
+        self.assertEqual(publisher["runs-on"], "ubuntu-24.04")
+        self.assertEqual(publisher["permissions"], {"actions": "read", "contents": "write"})
+        for check in ("github.event_name == 'workflow_dispatch' && inputs.t0_disk",
+                      "github.ref == format('refs/tags/bazel-t0-{0}', github.sha)",
+                      "github.event_name == 'pull_request' && github.repository == 'securely1g/sonic-buildimage'",
+                      "github.event.pull_request.head.repo.full_name == github.repository",
+                      "vars.BAZEL_VS_T0_PR_BRANCH != ''",
+                      "github.event.pull_request.head.ref == vars.BAZEL_VS_T0_PR_BRANCH"):
+            self.assertIn(check, publisher["if"])
+        step, = publisher["steps"]
+        self.assertNotIn("uses", step)
+        rows = []
+        for group, products in import_vs_disk.PRODUCTS.items():
+            job_id = {"vs": "vs_container", "vpp": "vpp_test_disk"}[group]
+            producer = jobs[job_id]
+            steps = {s["name"]: s for s in producer["steps"] if "name" in s}
+            for product in products:
+                self.assertEqual(producer["name"], product.job)
+                for build_step in product.build_steps:
+                    self.assertIn(build_step, steps)
+                upload = steps[product.upload_step]
+                self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+                self.assertIs(upload["with"]["archive"], False)
+                self.assertEqual(upload["with"]["name"], product.filename)
+                self.assertEqual(upload["with"]["if-no-files-found"], "error")
+                self.assertEqual(Path(upload["with"]["path"]).name, product.filename)
+                row = [product.filename]
+                for attribute in ("artifact-id", "artifact-digest"):
+                    source = "${{ steps." + upload["id"] + ".outputs." + attribute + " }}"
+                    output, = [key for key, value in producer["outputs"].items() if value == source]
+                    row.append("${{ needs." + job_id + ".outputs." + output + " }}")
+                rows.append(" ".join(row))
+        # Bash adds a newline to a here-string. A trailing newline in the YAML
+        # value would give the publisher's read loop an extra empty record.
+        shell_input = subprocess.check_output(["bash", "-c", 'cat <<< "$UPLOADS"'],
+                                              env={"UPLOADS": step["env"]["UPLOADS"]}, text=True)
+        self.assertCountEqual(shell_input.splitlines(), rows)
+
+    def test_publisher_verifies_all_files_before_making_its_draft_public(self):
+        """Exercise the release shell with real checksums, both authorized events, a retry and split assets."""
+        job = yaml.safe_load((ROOT / import_vs_disk.WORKFLOW).read_text())["jobs"]["publish-t0-disk"]
+        step, = job["steps"]
+        revision, base, head = "a" * 40, "b" * 40, "c" * 40
+        tag = "bazel-t0-" + revision
+        repo = "securely1g/sonic-buildimage"
+        names = [p.filename for group in import_vs_disk.PRODUCTS.values() for p in group]
+        ids = {name: i for i, name in enumerate(names, start=47)}
+        # One artifact is exactly on the split threshold in the miniature multipart case.
+        large = "sonic-vs.img.gz"
+        data = {name: name.encode() + (b"x" * 40 if name == large else b"") for name in names}
+        digests = {name: hashlib.sha256(content).hexdigest() for name, content in data.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            remote, assets = work / "remote", work / "assets"
+            remote.mkdir()
+            assets.mkdir()
+            gh = work / "gh"
+            gh.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                set -eu
+                case "$1 $2" in
+                  "api "*"/actions/artifacts/"*)
+                    path=${2#*/actions/artifacts/}
+                    if [[ "$path" == */zip ]]; then cat "remote/${path%/zip}.gz"; else cat "remote/$path.json"; fi ;;
+                  "api "*"/git/matching-refs/"*) echo '[]' ;;
+                  "api "*"/git/refs") printf '%s\\n' "$@" > created-ref ;;
+                  "api "*"/commits/$GITHUB_SHA") cat remote/merge.json ;;
+                  "api "*"/commits/bazel-t0-$GITHUB_SHA") echo "$TAG_SHA" ;;
+                  "release view") cat remote/release.json ;;
+                  "release create")
+                    [[ ! -e remote/release.json && " $* " == *" --draft "* && " $* " == *" --verify-tag "* ]]
+                    jq -n --arg tag "$3" --arg body "${*: -1}" '{tagName:$tag,isDraft:true,body:$body}' > remote/release.json ;;
+                  "release upload")
+                    jq -e .isDraft remote/release.json >/dev/null
+                    shift 3
+                    while [[ $# -gt 0 && "$1" != --* ]]; do cp -- "$1" "assets/$1"; shift; done ;;
+                  "release edit")
+                    [[ " $* " == *" --draft=false "* ]]
+                    test -s assets/producer.json
+                    touch remote/published ;;
+                  *) exit 1 ;;
+                esac
+                """))
+            gh.chmod(0o755)
+            (remote / "merge.json").write_text(json.dumps({"sha": revision, "parents": [{"sha": base}, {"sha": head}]}))
+            for name, index in ids.items():
+                (remote / f"{index}.gz").write_bytes(data[name])
+
+            def set_artifact_head(run_head):
+                for name, index in ids.items():
+                    metadata = {"id": index, "name": name, "expired": False, "digest": "sha256:" + digests[name],
+                                "size_in_bytes": len(data[name]),
+                                "workflow_run": {"id": 13, "repository_id": 5, "head_sha": run_head}}
+                    (remote / f"{index}.json").write_text(json.dumps(metadata))
+
+            env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", GITHUB_SHA=revision, GITHUB_RUN_ID="13",
+                       GITHUB_RUN_ATTEMPT="2", GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="5",
+                       GITHUB_SERVER_URL="https://github.com", GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_REF="refs/tags/" + tag, TAG_SHA=revision,
+                       UPLOADS="\n".join(f"{n} {i} {digests[n]}" for n, i in ids.items()))
+            pr = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/42/merge",
+                  "PR_NUMBER": "42", "PR_HEAD_SHA": head, "PR_BASE_SHA": base}
+
+            def publish(script=step["run"], **overrides):
+                return subprocess.run(["bash", "-c", script], cwd=work, capture_output=True, text=True,
+                                      env=dict(env, **overrides))
+
+            set_artifact_head(revision)
+            self.assertNotEqual(publish(**pr).returncode, 0)
+            self.assertNotEqual(publish(TAG_SHA=head).returncode, 0)
+            self.assertNotEqual(publish(UPLOADS=env["UPLOADS"].replace(digests[large], "0" * 64)).returncode, 0)
+            self.assertFalse((remote / "release.json").exists())
+            set_artifact_head(head)
+            self.assertNotEqual(publish(**dict(pr, PR_BASE_SHA=head)).returncode, 0)
+            # Corrupt the last download after earlier uploads have reached the private draft.
+            last = names[-1]
+            (remote / f"{ids[last]}.gz").write_bytes(b"changed")
+            self.assertNotEqual(publish(**pr).returncode, 0)
+            draft = json.loads((remote / "release.json").read_text())
+            self.assertTrue(draft["isDraft"])
+            self.assertFalse((remote / "published").exists())
+            self.assertFalse((assets / "producer.json").exists())
+            (remote / f"{ids[last]}.gz").write_bytes(data[last])
+            result = publish(**pr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((remote / "published").exists())
+            self.assertIn(f"ref=refs/tags/{tag}", (work / "created-ref").read_text().splitlines())
+            self.assertEqual(json.loads((assets / "producer.json").read_text()), {
+                "schema": 2, "artifacts": ids, "repository": repo, "revision": revision,
+                "run_id": 13, "run_attempt": 2, "pull_request": 42, "base_sha": base, "head_sha": head})
+            for name in ids:
+                self.assertEqual((assets / name).read_bytes(), data[name])
+            for overrides in ({"isDraft": False}, {"body": "another workflow run"}):
+                (remote / "release.json").write_text(json.dumps(dict(draft, **overrides)))
+                self.assertNotEqual(publish(**pr).returncode, 0)
+
+            (remote / "release.json").unlink()
+            for path in assets.iterdir():
+                path.unlink()
+            set_artifact_head(revision)
+            # Keep the split/verify/upload loop intact and reduce only the byte limits for the fixture.
+            script = step["run"].replace("2**31", str(len(data[large]))).replace("--bytes=1G", "--bytes=11")
+            result = publish(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            parts = sorted(assets.glob(large + ".part-*"))
+            self.assertGreater(len(parts), 1)
+            self.assertEqual([p.name for p in parts], [f"{large}.part-{i:04d}" for i in range(len(parts))])
+            self.assertEqual(b"".join(p.read_bytes() for p in parts), data[large])
+            self.assertFalse((assets / large).exists())
+            self.assertNotIn("pull_request", json.loads((assets / "producer.json").read_text()))
+
     def test_native_vs_installer_requires_manual_dispatch(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/bazel-image-rules.yml").read_text())
         self.assertEqual(
