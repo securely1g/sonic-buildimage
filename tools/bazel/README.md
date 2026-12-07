@@ -44,6 +44,60 @@ validates a single nonempty archive from `--query-output` and publishes it
 atomically to `--output`, retaining timestamps when its bytes are unchanged.
 The shared `docker.mk` recipe owns the Bazel `build` and `cquery` calls.
 
+## Check a change before pushing
+
+On pull requests, the **Changed Bazel tests and Go lock (AMD64)** GitHub Actions
+job runs this CLI on the proposed merge commit against the event's base SHA.
+It runs in the pinned Debian Trixie container on a GitHub-hosted AMD64 runner,
+independently of the VS installer gate.
+When the diff selects no checks, the job reports that outcome and skips Bazel
+setup and submodule downloads.
+
+From a checkout with the Bazel submodules prepared, run:
+
+```sh
+tools/bazel/presubmit --list                 # Show the selected tests and lock check
+tools/bazel/presubmit                        # Run them
+tools/bazel/presubmit --base HEAD            # Check local changes against HEAD
+tools/bazel/presubmit --needs-bazel          # Print true/false without starting Bazel
+```
+
+The default is the Git merge base of `HEAD` and `origin/master`. The command
+checks the current working tree, including branch changes and untracked files
+that Git would add. A rename selects both paths. Set `--base` to another branch
+or commit when needed. Set `BAZEL` to use a particular Bazel executable or wrapper.
+
+For each changed file in a component Bazel package, the command queries all
+test rules in its nearest package and runs the resulting labels in one
+`bazel test` invocation. This also catches missing BUILD entries. For example,
+adding a Python module under `src/sonic-config-engine/` selects
+`//src/sonic-config-engine:sonic_cfggen_cli_test` even if the developer forgot
+to include the new file in `_MODULES`. Changing the `src/sonic-gnmi` gitlink,
+the root `MODULE.bazel`, the Go ZIP lock or its updater selects
+`tools/bazel/go-lock --check`. When both checks apply, either failure makes
+the command exit nonzero.
+
+For a changed top-level Python helper test under `tools/bazel/tests/`, the CLI
+runs that unittest and checks for Bazel tests that declare the changed file
+in `srcs`. Automatic selection omits manual tests and the VS acceptance test
+that builds `sonic-vs.bin`. Explicit `--include` patterns can select those
+tests when running locally.
+
+To exercise a downstream consumer, include its label or a package pattern.
+For example, FRR’s upstream suite invokes the packaged `sonic-cfggen`:
+
+```sh
+tools/bazel/presubmit --include //src/sonic-bgpcfgd:upstream_tests
+```
+
+`--include //src/sonic-bgpcfgd:all` selects all test rules in that package.
+The query loads the selected packages without traversing the full dependency
+graph. The CLI reports skipped paths and empty selections. For shared Bazel
+configuration and Starlark changes, supply the relevant consumer packages or
+run CI. A successful run covers only the selected checks. Image assembly,
+other platforms and independent workspaces have their own CI. On a cold cache
+even a package test may need to fetch and build its toolchain and dependencies.
+
 ## Opt a container into the Make bridge
 
 `BUILD_WITH_BAZEL_WHEN_AVAILABLE` is the shared Make switch and defaults to `n`.
